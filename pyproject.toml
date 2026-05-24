@@ -1,0 +1,52 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "erdoterkep-client"
+version = "0.1.0"
+description = "Python client for the public NEBIH Erdoterkep GeoServer WMS/WFS services."
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT"
+authors = [
+  { name = "Primusz" }
+]
+keywords = ["gis", "geoserver", "wfs", "wms", "erdoterkep", "nebih", "eov"]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Intended Audience :: Developers",
+  "Intended Audience :: Science/Research",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Topic :: Scientific/Engineering :: GIS",
+]
+dependencies = [
+  "requests>=2.31",
+  "matplotlib>=3.8",
+  "pyproj>=3.6",
+  "pillow>=10.0",
+  "openpyxl>=3.1",
+]
+
+[project.optional-dependencies]
+shp = ["pyshp>=2.3"]
+gpkg = ["geopandas", "pyogrio"]
+dev = ["ruff>=0.5", "build>=1.2"]
+
+[project.scripts]
+erdoterkep = "erdoterkep_client:main"
+
+[project.urls]
+Homepage = "https://github.com/primusz/erdoterkep"
+Source = "https://github.com/primusz/erdoterkep"
+Erdoterkep = "https://erdoterkep.nebih.gov.hu/"
+
+[tool.setuptools]
+py-modules = ["erdoterkep_client"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py310"
