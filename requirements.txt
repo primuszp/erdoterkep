@@ -1,5 +1,0 @@
-requests>=2.31
-matplotlib>=3.8
-pyproj>=3.6
-pillow>=10.0
-openpyxl>=3.1

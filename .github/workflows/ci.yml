@@ -21,10 +21,16 @@ jobs:
           python-version: ${{ matrix.python-version }}
 
       - name: Install package
-        run: python -m pip install .[shp]
+        run: python -m pip install .[all,dev]
 
       - name: Compile
-        run: python -m py_compile erdoterkep_client.py
+        run: python -m compileall erdoterkep_client
+
+      - name: Lint
+        run: python -m ruff check erdoterkep_client tests
+
+      - name: Test
+        run: python -m pytest -q
 
       - name: CLI smoke test
         run: erdoterkep --catalog --catalog-group erdoreszlet

@@ -1,48 +1,59 @@
-# NÉBIH Erdőtérkép Python kliens
+# NÉBIH Erdőtérkép Python client
 
-Python kliens a publikus [NÉBIH Erdőtérkép](https://erdoterkep.nebih.gov.hu/) GeoServer WMS/WFS szolgáltatásaihoz.
+Python client for the public [NÉBIH Erdőtérkép](https://erdoterkep.nebih.gov.hu/) GeoServer WMS/WFS services.
 
-## Funkciók
+## Features
 
-- WFS vektoros lekérdezés GeoJSON/GML formátumban.
-- Shapefile export adattáblával (`.shp`, `.dbf`, `.shx`, `.prj`, `.cpg`).
-- Opcionális GeoPackage export `geopandas`/`pyogrio` használatával.
-- WMS raszter letöltés PNG/JPEG/SVG formátumban.
-- WMS `GetFeatureInfo` kattintási információ.
-- EOV koordináták kezelése az Erdőtérkép webes proj4 definíciójával.
-- Beépített rétegkatalógus: erdőrészletek, erdőtagok, szabad rendelkezésű erdők, tematikák.
-- CSV/XLSX adattábla export.
-- Gyors matplotlib plotok, opcionálisan OpenStreetMap alaptérképpel.
+- WFS vector queries in GeoJSON/GML format.
+- Shapefile export with attribute table (`.shp`, `.dbf`, `.shx`, `.prj`, `.cpg`).
+- Optional GeoPackage export via `geopandas`/`pyogrio`.
+- WMS raster download in PNG/JPEG/SVG format.
+- WMS `GetFeatureInfo` click queries.
+- EOV coordinate handling using the Erdőtérkép web client's proj4 definition.
+- Built-in layer catalog: forest parcels, forest units, freely disposable forests, thematic maps, fire protection, forest damage, regional divisions.
+- Daily fire-ban status per county plus a combined national fire-ban map.
+- Forest damage parcels by year (2021, 2023, 2024, 2025).
+- CSV/XLSX attribute table export.
+- Quick matplotlib plots, optionally with an OpenStreetMap basemap.
 
-## Telepítés
+## Installation
 
-Lokális használathoz:
-
-```powershell
-python -m pip install -r requirements.txt
-```
-
-Telepíthető csomagként:
+The base package only needs `requests` — that alone covers every WFS/WMS download
+(GeoJSON, GML, PNG/JPEG/SVG raster) plus CSV export (the `csv` module is part of the
+standard library). Every other feature is an optional extra, since each one is only
+needed for a specific capability:
 
 ```powershell
 python -m pip install .
 ```
 
-Shapefile exporthoz:
+| Extra | Needed for | Packages |
+|---|---|---|
+| `eov` | EOV <-> Web Mercator coordinate conversion | `pyproj` |
+| `plot` | matplotlib plots, OSM basemap | `matplotlib`, `pillow` |
+| `excel` | `.xlsx` attribute table export | `openpyxl` |
+| `shp` | Shapefile export | `pyshp` |
+| `gpkg` | GeoPackage export | `geopandas`, `pyogrio` |
+| `all` | everything above | — |
 
 ```powershell
-python -m pip install -r requirements-shp.txt
-# vagy
-python -m pip install ".[shp]"
+python -m pip install ".[eov,plot]"
+# or simply install every feature:
+python -m pip install ".[all]"
 ```
 
-GeoPackage exporthoz:
+If a package required for some feature is missing, the method you called (e.g.
+`eov_to_web_mercator`, `plot_on_osm_basemap`, `save_excel`) raises a clear error telling
+you which extra to install — you don't need to guess up front what you'll need.
+
+For development (`ruff`, `pytest`, `build`):
 
 ```powershell
-python -m pip install ".[gpkg]"
+python -m pip install -e ".[dev,all]"
+pytest
 ```
 
-## Gyors Python példa
+## Quick Python example
 
 ```python
 from erdoterkep_client import NebihGeoServerClient
@@ -85,9 +96,10 @@ count = client.download_vector_data(
 print(count)
 ```
 
-A Shapefile mezőnevei a DBF 10 karakteres limitje miatt rövidülhetnek. Az eredeti mezőnév mapping a létrejövő `*_metadata.json` fájlban található.
+Shapefile field names may be shortened due to the DBF sidecar's 10-character limit. The
+original field name mapping is written to the resulting `*_metadata.json` file.
 
-## OSM alaptérképes plot
+## OSM basemap plot
 
 ```python
 from erdoterkep_client import NebihGeoServerClient
@@ -102,22 +114,24 @@ client.plot_on_osm_basemap(
 )
 ```
 
-## Parancssori használat
+## Command-line usage
 
-Ha a projektet `python -m pip install .` paranccsal telepíted, az `erdoterkep` parancs is elérhető. Lokálisan ugyanaz futtatható `python erdoterkep_client.py` formában.
+If you installed the project with `python -m pip install .`, the `erdoterkep` command is
+also available. Without installing, from a source checkout, the same thing runs as
+`python -m erdoterkep_client`.
 
-Rétegkatalógus:
+Layer catalog:
 
 ```powershell
-python erdoterkep_client.py --catalog
-python erdoterkep_client.py --catalog --catalog-group erdoreszlet
-python erdoterkep_client.py --catalog --catalog-group tematika
+erdoterkep --catalog
+erdoterkep --catalog --catalog-group erdoreszlet
+erdoterkep --catalog --catalog-group tematika
 ```
 
-EOV bboxból GeoJSON + CSV + OSM plot:
+GeoJSON + CSV + OSM plot from an EOV bbox:
 
 ```powershell
-python erdoterkep_client.py `
+erdoterkep `
   --layer erdoreszletek `
   --eov-bbox 749957,319441,750289,318868 `
   --out erdoreszletek.geojson `
@@ -129,24 +143,24 @@ python erdoterkep_client.py `
 Shapefile export:
 
 ```powershell
-python erdoterkep_client.py `
+erdoterkep `
   --layer erdoreszletek `
   --eov-bbox 749957,319441,750289,318868 `
   --format shp `
   --out erdoreszletek_shp
 ```
 
-WMS raszter:
+WMS raster:
 
 ```powershell
-python erdoterkep_client.py `
+erdoterkep `
   --raster `
   --layer korzetek `
   --eov-bbox 749957,319441,750289,318868 `
   --out korzetek.png
 ```
 
-Tematikus WMS térkép Pythonból:
+Thematic WMS map from Python:
 
 ```python
 from erdoterkep_client import NebihGeoServerClient
@@ -157,31 +171,93 @@ raster = client.get_thematic_map("uzemmod", bbox=bbox)
 client.save_bytes(raster, "uzemmod.png")
 ```
 
-## Beépített rétegek
+## Built-in layers
 
-Fontosabb kulcsok:
+Key catalog entries:
 
-- `erdoreszletek` -> `KUL_RESZLET_VW`
-- `erdotagok` -> `KUL_TAG`
-- `szabad_erdok` -> `SZRE_VW`
-- `korzetek` -> `MV_KORZETEK`
-- `helysegek` -> `MV_HELYSEGEK`
-- `nyilvanos_erdoterv` -> `NYILVANOS_ERDOTERVI_ADATOK`
+- `erdoreszletek` -> `KUL_RESZLET_VW` (forest parcels)
+- `erdotagok` -> `KUL_TAG` (forest units)
+- `szabad_erdok` -> `SZRE_VW` (freely disposable forests)
+- `korzetek` -> `MV_KORZETEK` (forestry districts)
+- `helysegek` -> `MV_HELYSEGEK` (forestry settlements)
+- `nyilvanos_erdoterv` -> `NYILVANOS_ERDOTERVI_ADATOK` (public forest plan data)
 
-Tematikák:
+> Note: `KUL_TAG`, `SZRE_VW`, `MV_HELYSEGEK` and `NYILVANOS_KORZETEK` no longer appear in
+> the server's `GetCapabilities` response, but WFS/WMS queries against them still work
+> (unadvertised but reachable layers).
 
-- `tulajdonforma`
-- `elsodleges_rendeltetes`
-- `uzemmod`
-- `vedettseg`
+Thematic maps (`KUL_RESZLET_VW`-based WMS styles):
+
+- `tulajdonforma` (ownership type)
+- `elsodleges_rendeltetes` (primary purpose)
+- `uzemmod` (management mode)
+- `vedettseg` (protection status)
 - `natura2000`
-- `tuzveszely`
-- `talajtipus`
-- `klima`
+- `tuzveszely` (fire hazard class)
+- `talajtipus` (soil type group)
+- `klima` (climate)
 
-## EOV koordináták
+Fire protection (`tuzvedelem` group):
 
-Az EOV helper metódusok a webes Erdőtérképben használt proj4 definíciót követik:
+- `napi_tuztilalom` -> `NAPI_TUZTILALOM` (daily fire-ban status per county)
+- `tuz_cim` -> `TUZ_CIM` (ban title)
+- `tuz_alcim` -> `XE_TUZ_CIM` (ban subtitle and date)
+- `tuzgyujtas_terkep` -> `tuzgyujtas` (combined national fire-ban map, raster only)
+
+Forest damage (`erdokar` group, one layer per year): `erdokar_2021`, `erdokar_2023`,
+`erdokar_2024`, `erdokar_2025` -> `kar_reszletek_<year>`.
+Their default style is `kar_sum_kar` (total damage extent); earlier years also offer
+styles for specific damage types (e.g. `kar_rovar`, `kar_korokozo`, `kar_abiotikus`,
+`kar_gerinces`, `kar_emberi`, `kar_novenyi`, `kar_fapusztul`, `kar_ismeretlen`,
+`kar_vedekezes`) — request these via the `style` parameter of `get_raster`/`get_thematic_map`.
+
+Regional divisions (`tajbeosztas` group):
+
+- `erdeszeti_taj` -> `etajak` (forestry landscape zones)
+- `erdotervezesi_osztaly` -> `regionalis_osztalyok` (regional forest planning divisions)
+- `korzet_erdosultseg` -> `korzet_erdosultseg` (forest cover % per district)
+
+Other:
+
+- `reszlet_friss` -> `RESZLET_FRISS` (recently modified forest parcels; WFS only, the
+  server-side WMS rendering currently errors out)
+- `erdo_raszter_2020` -> `erdo2020_raszter` (2020 binary forest raster, WMS only)
+
+Every catalog layer supports both vector (WFS) **and** raster (WMS) access, except these 3:
+
+| Key | Vector (WFS) | Raster (WMS) | Reason |
+|---|---|---|---|
+| `tuzgyujtas_terkep` | ❌ | ✅ | No standalone WFS feature type; only exists as a combined WMS raster. |
+| `reszlet_friss` | ✅ | ❌ | Server-side WMS rendering fails (`ORA-13226`: no spatial index). |
+| `erdo_raszter_2020` | ❌ | ✅ | Binary forest-cover raster; no WFS feature type behind it. |
+
+If you try to query one of these in an unsupported direction (`get_vector`/`get_features`
+or `get_raster`/`get_map`/`get_feature_info`), the client immediately raises
+`LayerCapabilityError` (no HTTP call is made) with the reason above, instead of the NÉBIH
+server's cryptic error message. This is also a `ValueError`, so older `except ValueError`
+call sites still catch it. `erdoterkep --catalog` also prints the `vector=`/`raster=` flags
+and any note for each layer.
+
+## Fire protection and forest damage
+
+```python
+from erdoterkep_client import NebihGeoServerClient
+
+client = NebihGeoServerClient()
+
+fire_ban = client.get_tuztilalom()
+print(fire_ban["features"][0]["properties"])
+
+bbox = client.eov_bbox_to_web_mercator((400000, 350000), (900000, 50000))
+client.save_bytes(client.get_tuzgyujtasi_terkep(bbox), "tuzgyujtas.png")
+
+forest_damage_2025 = client.get_erdokar(2025, max_features=500)
+client.save_table(forest_damage_2025, "erdokar_2025.csv")
+```
+
+## EOV coordinates
+
+The EOV helper methods follow the proj4 definition used by the Erdőtérkép web client:
 
 ```text
 +proj=somerc +lat_0=47.14439372222222 +lon_0=19.04857177777778
@@ -189,7 +265,8 @@ Az EOV helper metódusok a webes Erdőtérképben használt proj4 definíciót k
 +towgs84=52.17,-71.82,-14.9,0,0,0,0 +units=m +no_defs
 ```
 
-A metódusok bemeneti sorrendje a térképi gyakorlatban használt `EOV Y, EOV X`, vagyis keleti koordináta, északi koordináta:
+The methods take arguments in the `EOV Y, EOV X` order commonly used in map UIs, i.e.
+easting first, then northing:
 
 ```python
 client.eov_to_web_mercator(eov_y=749957, eov_x=319441)
@@ -199,12 +276,56 @@ client.eov_bbox_to_web_mercator(
 )
 ```
 
-## Megjegyzések
+## Package layout
 
-- A WFS `bbox` szűrés a bboxot metsző objektumokat adja vissza, nem vágja le a geometriát a bbox határán.
-- Az OpenStreetMap alaptérkép használatakor tartsd be az OSM tile usage policy-t.
-- A NÉBIH szolgáltatás publikus, de nagy tömegű lekérdezés előtt érdemes saját cache-t és késleltetést használni.
+As of 0.3.0 the client is a package (not a single file), split by responsibility:
 
-## Licenc
+| Module | Responsibility |
+|---|---|
+| `catalog.py` | Layer catalog, Hungarian aliases, `require_capability` — no network dependency. |
+| `projection.py` | EOV <-> Web Mercator conversion — no network dependency. |
+| `geojson_utils.py` | GeoJSON ring/property iterators — no network dependency. |
+| `export.py` | Saving to GeoJSON/GML/CSV/XLSX/Shapefile/GeoPackage. |
+| `tiles.py` | OSM tile math and mosaic fetching. |
+| `plotting.py` | matplotlib rendering (lazily imported). |
+| `models.py` | `MapRequest`, `LayerInfo`, `ErdoterkepResult` data classes. |
+| `client.py` | `NebihGeoServerClient` — the class that actually does the HTTP work. |
+| `cli.py` | The `erdoterkep` command / `python -m erdoterkep_client`. |
 
-MIT. Lásd: [LICENSE](LICENSE).
+`from erdoterkep_client import NebihGeoServerClient` imports keep working unchanged — the
+split above is internal organization; the package root (`__init__.py`) still exposes
+everything from one place.
+
+## Error handling
+
+Every exception raised by this library derives from a common `ErdoterkepError` base
+class, so a single `except ErdoterkepError` catches all library-specific errors:
+
+```python
+from erdoterkep_client import ErdoterkepError, LayerCapabilityError, UnknownLayerError
+
+try:
+    client.get_features("tuzgyujtas_terkep")
+except LayerCapabilityError as exc:
+    print("unsupported query direction:", exc)
+except ErdoterkepError as exc:
+    print("other library error:", exc)
+```
+
+The subclasses also inherit from the built-in exception types earlier releases raised, so
+existing `except ValueError` / `except RuntimeError` / `except KeyError` call sites still
+catch them unchanged:
+
+- `UnknownLayerError` — `ErdoterkepError` + `KeyError` (e.g. `get_erdokar(2022)`, an unsupported year).
+- `LayerCapabilityError` — `ErdoterkepError` + `ValueError` (the vector/raster check above).
+- `ResponseFormatError` — `ErdoterkepError` + `RuntimeError` (the server responded in an unexpected format).
+
+## Notes
+
+- WFS `bbox` filtering returns objects that intersect the bbox; it does not clip the geometry to the bbox boundary.
+- Follow the OpenStreetMap tile usage policy when using the OSM basemap.
+- The NÉBIH service is public, but for high-volume querying consider your own caching and rate limiting.
+
+## License
+
+MIT. See [LICENSE](LICENSE).

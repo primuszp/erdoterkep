@@ -1,2 +1,0 @@
-requests>=2.31
-pyshp>=2.3
