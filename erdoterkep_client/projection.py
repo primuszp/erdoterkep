@@ -9,11 +9,12 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 from functools import cache
+from math import ceil
 from typing import Any
 
 from ._optional import require
 from .exceptions import ErdoterkepError
-from .models import WEB_MERCATOR, BBox, Point
+from .models import WEB_MERCATOR, BBox, Point, validate_bbox
 
 ERDOTERKEP_EOV_PROJ4 = (
     "+proj=somerc +lat_0=47.14439372222222 +lon_0=19.04857177777778 "
@@ -23,9 +24,9 @@ ERDOTERKEP_EOV_PROJ4 = (
 
 
 @cache
-def _transformer() -> Any:
+def _transformer(target: str = WEB_MERCATOR) -> Any:
     pyproj = require("pyproj", "eov")
-    return pyproj.Transformer.from_crs(pyproj.CRS.from_proj4(ERDOTERKEP_EOV_PROJ4), WEB_MERCATOR, always_xy=True)
+    return pyproj.Transformer.from_crs(pyproj.CRS.from_proj4(ERDOTERKEP_EOV_PROJ4), target, always_xy=True)
 
 
 def eov_to_web_mercator(eov_y: float, eov_x: float) -> Point:
@@ -37,6 +38,31 @@ def eov_to_web_mercator(eov_y: float, eov_x: float) -> Point:
     order: EOV Y/easting first, EOV X/northing second.
     """
     return _transformer().transform(eov_y, eov_x)
+
+
+def web_mercator_to_eov(x: float, y: float) -> Point:
+    """Invert the map projection, returning EOV easting and northing."""
+    project = _transformer().transform
+    east, north = project(x, y, direction="INVERSE", errcheck=True)
+    # Cancel the sub-millimetre round-trip drift of the 2D datum shift at selection edges.
+    east2, north2 = project(*project(east, north), direction="INVERSE")
+    return 2 * east - east2, 2 * north - north2
+
+
+def eov_query_bounds(bbox: BBox) -> BBox:
+    """Enclose all four curved EOV edges for the Web Mercator candidate query."""
+    validate_bbox(bbox)
+    left, bottom, right, top = bbox
+    # At 100 m spacing in Hungary the projected edge deviates by less than 1 mm.
+    steps = max(1, min(10000, ceil(max(right - left, top - bottom) / 100)))
+    xs = [left + (right - left) * i / steps for i in range(steps + 1)]
+    ys = [bottom + (top - bottom) * i / steps for i in range(steps + 1)]
+    x, y = _transformer().transform(
+        xs + xs + [left] * len(ys) + [right] * len(ys),
+        [bottom] * len(xs) + [top] * len(xs) + ys + ys,
+        errcheck=True,
+    )
+    return min(x) - 0.001, min(y) - 0.001, max(x) + 0.001, max(y) + 0.001
 
 
 def eov_corners(upper_left: Point, lower_right: Point) -> list[Point]:

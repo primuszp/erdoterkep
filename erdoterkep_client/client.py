@@ -90,7 +90,7 @@ class NebihGeoServerClient(AbstractContextManager["NebihGeoServerClient"]):
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
-        self._geometry_names: dict[str, str] = {}
+        self._feature_types: dict[str, tuple[str, dict[str, str]]] = {}
         self.session = requests.Session()
         self.session.headers.update({"User-Agent": user_agent})
 
@@ -162,21 +162,61 @@ class NebihGeoServerClient(AbstractContextManager["NebihGeoServerClient"]):
     def describe_feature_type(self, layer: str) -> str:
         return self.request("wfs", self._wfs_params("DescribeFeatureType", layer)).text
 
-    def _geometry_name(self, typename: str) -> str:
-        """Resolve the geometry column once per WFS feature type."""
-        if typename not in self._geometry_names:
+    def _feature_type(self, typename: str) -> tuple[str, dict[str, str]]:
+        """Resolve geometry and attribute columns once per WFS feature type."""
+        if typename not in self._feature_types:
             schema = _parse_xml(self.describe_feature_type(typename))
+            geometry = ""
+            fields = {}
             for field in schema.findall(".//{*}element"):
                 field_type = field.get("type", "")
                 name = field.get("name")
-                if name and field_type.startswith("gml:") and field_type.endswith("PropertyType"):
-                    self._geometry_names[typename] = name
-                    break
-            else:
+                if not name or field.get("substitutionGroup"):
+                    continue
+                if field_type.startswith("gml:") and field_type.endswith("PropertyType"):
+                    geometry = geometry or name
+                else:
+                    fields[name] = field_type.split(":")[-1]
+            if not geometry:
                 raise ResponseFormatError(f"No geometry field advertised for {typename}")
-        return self._geometry_names[typename]
+            self._feature_types[typename] = geometry, fields
+        return self._feature_types[typename]
+
+    def feature_schema(self, layer: str) -> dict[str, str]:
+        """Return non-geometry field names and XML schema types in source order."""
+        catalog.require_capability(layer, "vector")
+        _, fields = self._feature_type(self.typename(self.resolve_layer(layer)))
+        return fields.copy()
 
     # -- WFS vector access --
+
+    def _feature_params(self, layer: str, bbox: BBox | None, srs: str, cql_filter: str | None) -> dict[str, Any]:
+        catalog.require_capability(layer, "vector")
+        params = self._wfs_params("GetFeature", layer)
+        params["srsName"] = srs
+        if bbox is not None:
+            validate_bbox(bbox)
+            if cql_filter:
+                # GeoServer rejects separate BBOX and CQL_FILTER parameters.
+                geometry, _ = self._feature_type(params["typeName"])
+                field = geometry.replace('"', '""')
+                crs = srs.replace("'", "''")
+                cql_filter = f"""BBOX("{field}",{self.bbox_string(bbox)},'{crs}') AND ({cql_filter})"""
+            else:
+                params["bbox"] = self.bbox_string(bbox, srs)
+        if cql_filter:
+            params["CQL_FILTER"] = cql_filter
+        return params
+
+    def count_features(self, layer: str, *, bbox: BBox, srs: str = WEB_MERCATOR, cql_filter: str | None = None) -> int:
+        """Get the server's WFS hit count without downloading any geometries."""
+        params = self._feature_params(layer, bbox, srs, cql_filter)
+        params["resultType"] = "hits"
+        root = _parse_xml(self.request("wfs", params).text)
+        count = root.get("numberOfFeatures", root.get("numberMatched", ""))
+        if root.tag.split("}")[-1] != "FeatureCollection" or not count.isdecimal():
+            raise ResponseFormatError(f"A(z) {layer} réteg találatainak száma nem állapítható meg.")
+        return int(count)
 
     def get_features(
         self,
@@ -194,22 +234,10 @@ class NebihGeoServerClient(AbstractContextManager["NebihGeoServerClient"]):
         For GeoJSON output this returns a Python dict. For GML/XML output this
         returns raw text.
         """
-        catalog.require_capability(layer, "vector")
-        params = self._wfs_params("GetFeature", layer)
-        params.update(srsName=srs, outputFormat=output_format)
-        if bbox is not None:
-            validate_bbox(bbox)
-            if cql_filter:
-                # GeoServer rejects separate BBOX and CQL_FILTER parameters.
-                field = self._geometry_name(params["typeName"]).replace('"', '""')
-                crs = srs.replace("'", "''")
-                cql_filter = f"""BBOX("{field}",{self.bbox_string(bbox)},'{crs}') AND ({cql_filter})"""
-            else:
-                params["bbox"] = self.bbox_string(bbox, srs)
+        params = self._feature_params(layer, bbox, srs, cql_filter)
+        params["outputFormat"] = output_format
         if max_features is not None:
             params["maxFeatures"] = int(max_features)
-        if cql_filter:
-            params["CQL_FILTER"] = cql_filter
 
         response = self.request("wfs", params)
         if output_format in {"application/json", "json"}:
