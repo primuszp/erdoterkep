@@ -242,7 +242,7 @@ function start(catalog) {
     timer,
     version = 0;
   let mode = "preview";
-  function entry(info) {
+  function entry(info, showCount = false) {
     const row = element("div", "", "entry row");
     const label = element("label", "", "row");
     const box = element("input");
@@ -254,7 +254,7 @@ function start(catalog) {
       changed();
     };
     label.append(box, info.title);
-    const stats = report?.layers.find((l) => l.layer === info.layer);
+    const stats = showCount && chosen.has(info.key) && report?.layers.find((l) => l.layer === info.layer);
     if (!info.vector) label.append(element("small", "Csak kép"));
     else if (!info.raster) label.append(element("small", "Csak adat"));
     else if (stats) label.append(element("small", number(stats.count ?? stats.hits) + " db"));
@@ -280,9 +280,10 @@ function start(catalog) {
   }
   function renderLayers() {
     const visible = layers.filter((l, i) => i < 2 || chosen.has(l.key) || map.visible(l.key));
-    $("chosen").replaceChildren(...visible.map(entry));
+    $("chosen").replaceChildren(...visible.map((l) => entry(l, true)));
   }
   function show(title, render, download = false) {
+    $("confirm").disabled = false;
     $("heading").textContent = title;
     filter.value = "";
     filter.hidden = download;
@@ -309,6 +310,7 @@ function start(catalog) {
           contents.append(element("h3", groups[group] || group));
         }
         contents.append(entry(l));
+        if (l.note) contents.append(element("p", l.note, "note"));
       }
     });
   function details(term) {
@@ -343,7 +345,7 @@ function start(catalog) {
       for (const f of fields)
         row("td", [
           f.name,
-          f.type,
+          f.storage ? f.type + " → " + f.storage : f.type,
           f.unit || "–",
           f.dbf,
           f.populated === null ? "–" : f.populated + "/" + l.count,
@@ -403,9 +405,12 @@ function start(catalog) {
     );
   }
   async function save() {
+    const current = version;
+    const active = () => current === version && dialog.open && $("confirm").onclick === save;
     $("confirm").disabled = true;
     try {
       const data = await request(job + "/download");
+      if (!active()) return;
       const link = element("a");
       link.download = "erdoterkep.zip";
       link.href = URL.createObjectURL(data);
@@ -416,10 +421,11 @@ function start(catalog) {
       dialog.close();
       statusText("A ZIP-et átadtuk a böngészőnek.");
     } catch (error) {
+      if (!active()) return;
       dialog.close();
       statusText(error.message, "error");
     } finally {
-      $("confirm").disabled = false;
+      if (active()) $("confirm").disabled = false;
     }
   }
 

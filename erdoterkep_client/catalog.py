@@ -90,7 +90,7 @@ LAYER_CATALOG: dict[str, LayerInfo] = dict(
             style="point",
             raster=False,
             note="A szerver oldali WMS renderelés jelenleg hibázik (ORA-13226: nincs térbeli index), "
-            "csak WFS-en (vektorosan) kérdezhető le.",
+            "a térbeli szűrés WFS-en is hibát adhat.",
         ),
         _entry(
             "erdo_raszter_2020",

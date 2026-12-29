@@ -100,7 +100,15 @@ def _table(path: Path, fields: list[str], records: list[dict[str, Any]]) -> None
 
 
 def write_layer(
-    data: dict[str, Any], directory: Path, layer: str, srs: str, vector: str, table: str, schema: dict[str, str]
+    data: dict[str, Any],
+    directory: Path,
+    layer: str,
+    srs: str,
+    vector: str,
+    table: str,
+    schema: dict[str, str],
+    *,
+    geometry: str = "",
 ) -> None:
     """Write the selected files in a temporary directory, from already projected features."""
     if not layer or Path(layer).name != layer or '"' in layer:
@@ -113,6 +121,17 @@ def write_layer(
     if any(row.keys() != schema.keys() for row in records):
         raise ValueError(f"{layer} – a rekordok mezői eltérnek a mezőjegyzéktől.")
     path = directory / f"{layer}.{vector}"
+    family = {
+        "MultiSurface": "MultiPolygon",
+        "MultiCurve": "MultiLineString",
+        "Curve": "LineString",
+        "Surface": "Polygon",
+    }.get(geometry, geometry)
+    empty_geometry = (
+        family
+        if family in {"Point", "MultiPoint", "Polygon", "MultiPolygon", "LineString", "MultiLineString"}
+        else None
+    )
     if vector in {"shp", "gpkg"}:
         types = {k: export._column_type([r[k] for r in records], xsd) for k, xsd in schema.items()}
     if vector == "shp":
@@ -121,12 +140,12 @@ def write_layer(
                 shape = require("shapely.geometry", "gui").shape
                 if any(not f.get("geometry") or shape(f["geometry"]).has_z for f in features):
                     raise ValueError("A Shapefile-hoz kétdimenziós geometria szükséges.")
-            export.save_shapefile(data, path, layer, srs, schema=schema)
+            export.save_shapefile(data, path, layer, srs, schema=schema, empty_geometry=empty_geometry)
             _check_shp(path, srs, types, features)
         except (ValueError, OverflowError) as exc:
             raise ValueError(f"{layer} – {exc} Válassza a GeoPackage formátumot.") from exc
     elif vector == "gpkg":
-        export.save_geopackage(data, path, srs, schema=schema)
+        export.save_geopackage(data, path, srs, schema=schema, empty_geometry=empty_geometry)
         _check_gpkg(path, srs, types, features)
     elif vector == "geojson":
         if srs != "EPSG:4326":

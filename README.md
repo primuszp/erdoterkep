@@ -90,7 +90,8 @@ Every vector and table includes all source fields, even entirely null columns.
 Read `metadata.json` for the query, counts, CRS and join keys. Each layer has a
 `*_mezok.csv` field dictionary and `*_eredeti.json` original properties keyed
 to the export. DBF names are limited to ten characters and blank text can be
-indistinguishable from null. Use GeoPackage for full names and typed nulls.
+indistinguishable from null. Date and time strings retain their original text and
+the field dictionary flags their storage type. Use GeoPackage for full names and typed nulls.
 If a DBF value would be truncated, the export stops. Spreadsheet-sensitive CSV
 strings are escaped, and XLSX stores high-precision numbers as text when needed.
 

@@ -90,7 +90,7 @@ class NebihGeoServerClient(AbstractContextManager["NebihGeoServerClient"]):
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
-        self._feature_types: dict[str, tuple[str, dict[str, str]]] = {}
+        self._feature_types: dict[str, tuple[str, str, dict[str, str]]] = {}
         self.session = requests.Session()
         self.session.headers.update({"User-Agent": user_agent})
 
@@ -162,11 +162,11 @@ class NebihGeoServerClient(AbstractContextManager["NebihGeoServerClient"]):
     def describe_feature_type(self, layer: str) -> str:
         return self.request("wfs", self._wfs_params("DescribeFeatureType", layer)).text
 
-    def _feature_type(self, typename: str) -> tuple[str, dict[str, str]]:
+    def _feature_type(self, typename: str) -> tuple[str, str, dict[str, str]]:
         """Resolve geometry and attribute columns once per WFS feature type."""
         if typename not in self._feature_types:
             schema = _parse_xml(self.describe_feature_type(typename))
-            geometry = ""
+            geometry = family = ""
             fields = {}
             for field in schema.findall(".//{*}element"):
                 field_type = field.get("type", "")
@@ -174,19 +174,27 @@ class NebihGeoServerClient(AbstractContextManager["NebihGeoServerClient"]):
                 if not name or field.get("substitutionGroup"):
                     continue
                 if field_type.startswith("gml:") and field_type.endswith("PropertyType"):
-                    geometry = geometry or name
+                    if not geometry:
+                        geometry = name
+                        family = field_type.removeprefix("gml:").removesuffix("PropertyType")
                 else:
                     fields[name] = field_type.split(":")[-1]
             if not geometry:
                 raise ResponseFormatError(f"No geometry field advertised for {typename}")
-            self._feature_types[typename] = geometry, fields
+            self._feature_types[typename] = geometry, family, fields
         return self._feature_types[typename]
 
     def feature_schema(self, layer: str) -> dict[str, str]:
         """Return non-geometry field names and XML schema types in source order."""
         catalog.require_capability(layer, "vector")
-        _, fields = self._feature_type(self.typename(self.resolve_layer(layer)))
+        _, _, fields = self._feature_type(self.typename(self.resolve_layer(layer)))
         return fields.copy()
+
+    def feature_geometry(self, layer: str) -> str:
+        """Return the GML geometry family advertised for a WFS layer."""
+        catalog.require_capability(layer, "vector")
+        _, family, _ = self._feature_type(self.typename(self.resolve_layer(layer)))
+        return family
 
     # -- WFS vector access --
 
@@ -198,7 +206,7 @@ class NebihGeoServerClient(AbstractContextManager["NebihGeoServerClient"]):
             validate_bbox(bbox)
             if cql_filter:
                 # GeoServer rejects separate BBOX and CQL_FILTER parameters.
-                geometry, _ = self._feature_type(params["typeName"])
+                geometry, _, _ = self._feature_type(params["typeName"])
                 field = geometry.replace('"', '""')
                 crs = srs.replace("'", "''")
                 cql_filter = f"""BBOX("{field}",{self.bbox_string(bbox)},'{crs}') AND ({cql_filter})"""

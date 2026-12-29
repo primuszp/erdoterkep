@@ -41,6 +41,9 @@ class Server:
         self.hits = []
         self.limit = False
 
+    def feature_geometry(self, layer):
+        return "Polygon"
+
     def feature_schema(self, layer):
         return {"TER": "decimal", "TERULET": "string", "EMPTY": "string", "CODE": "string"}
 
@@ -189,3 +192,61 @@ def test_over_limit_never_starts_download(monkeypatch):
     with pytest.raises(ValueError, match="kisebb területet"):
         job.run(selection(), prepare=True)
     assert not c.vectors and not job.archive
+
+
+def test_keep_candidate_only_attributes(monkeypatch):
+    c = Server()
+    vector = c.get_vector
+
+    def request(name, **kwargs):
+        data = vector(name, **kwargs)
+        data["features"].append(
+            {
+                "type": "Feature",
+                "geometry": {"type": "Point", "coordinates": eov_to_web_mercator(750289.001, 319000)},
+                "properties": {"EXTRA": 1},
+            }
+        )
+        return data
+
+    monkeypatch.setattr(c, "get_vector", request)
+    monkeypatch.setattr(c, "count_features", lambda *a, **kw: 2)
+    job = AreaDownload(c, tuple(BBOX))
+    layer = job.run(selection(), prepare=True)["layers"][0]
+    assert layer["count"] == 1 and layer["source_fields"] == 5
+    with ZipFile(io.BytesIO(job.archive)) as z:
+        assert json.loads(z.read("erdoreszletek.geojson"))["features"][0]["properties"]["EXTRA"] is None
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"crs": {"type": "name", "properties": {"name": "EPSG:23700"}}},
+        {"numberMatched": "2", "numberReturned": 1},
+        {"numberReturned": 0},
+    ],
+)
+def test_inconsistent_response_never_verified(monkeypatch, extra):
+    c = Server()
+    vector = c.get_vector
+    monkeypatch.setattr(c, "get_vector", lambda *a, **kw: {**vector(*a, **kw), **extra})
+    job = AreaDownload(c, tuple(BBOX))
+    with pytest.raises(ValueError, match="Erdőrészletek"):
+        job.run(selection(), prepare=True)
+    assert job.archive is None
+
+
+@pytest.mark.parametrize("fmt", ["shp", "gpkg"])
+def test_empty_point_layer_preserves_schema(monkeypatch, fmt, tmp_path):
+    import pyogrio
+
+    c = Server()
+    monkeypatch.setattr(c, "count_features", lambda *a, **kw: 0)
+    monkeypatch.setattr(c, "feature_schema", lambda name: {"ERVTOL": "dateTime"})
+    monkeypatch.setattr(c, "feature_geometry", lambda name: "Point")
+    job = AreaDownload(c, tuple(BBOX))
+    report = job.run(selection(vector=fmt, table="", layers=["tuz_cim"]), prepare=True)
+    with ZipFile(io.BytesIO(job.archive)) as z:
+        z.extractall(tmp_path)
+    assert pyogrio.read_info(tmp_path / ("tuz_cim." + fmt))["geometry_type"] == "Point"
+    assert report["layers"][0]["fields"][0]["storage"] == "string"

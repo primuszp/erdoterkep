@@ -17,8 +17,9 @@ from . import export, projection, spatial
 from ._optional import require
 from .catalog import LAYER_CATALOG
 from .client import NebihGeoServerClient
-from .enrichment import Enriched, enrich
+from .enrichment import Enriched, enrich, extra_fields
 from .exceptions import ResponseFormatError
+from .geojson_utils import validate_features
 from .gis_export import write_layer
 from .models import WEB_MERCATOR, BBox, LayerInfo, validate_bbox
 
@@ -134,6 +135,7 @@ def _fields(schema: dict[str, str], enriched: Enriched | None = None) -> list[di
         {
             "name": name,
             "type": kind,
+            "storage": "string" if kind.lower() in {"date", "datetime", "time"} else "",
             "dbf": short[name],
             "unit": enriched.units.get(name, "") if enriched else "",
             "populated": sum(f["properties"][name] is not None for f in enriched.data["features"])
@@ -175,6 +177,7 @@ class AreaDownload:
         self.archive: bytes | None = None
         self._counts: dict[str, int] = {}
         self._schemas: dict[str, dict[str, str]] = {}
+        self._extras: dict[str, dict[str, str]] = {}
         self._data: dict[str, dict] = {}
         self._times: dict[str, str] = {}
 
@@ -196,14 +199,23 @@ class AreaDownload:
                 if count
                 else {"type": "FeatureCollection", "features": []}
             )
-            actual = len(data["features"])
+            candidates = validate_features(data)
+            actual = len(candidates)
             if actual != count:
                 del self._counts[name]
                 raise ValueError(
                     f"A várt {count} helyett {actual} rekord érkezett. Próbáld újra vagy jelölj ki kisebb területet."
                 )
+            for counter in ("numberMatched", "numberReturned", "totalFeatures"):
+                if counter in data and str(data[counter]) != str(count):
+                    del self._counts[name]
+                    raise ValueError(
+                        f"Eltérő WFS-darabszám ({counter} = {data[counter]}, várt = {count}). Frissítsd az előnézetet."
+                    )
             progress("Pontos térbeli szűrés")
-            self._data[name] = spatial.select_features(data, self.bbox)
+            selected = spatial.select_features(data, self.bbox)
+            self._extras[name] = extra_fields(candidates, self._schemas.get(name, {}))
+            self._data[name] = selected
             self._times[name] = _now()
         return self._data[name]
 
@@ -222,6 +234,7 @@ class AreaDownload:
             "title": item.title,
             "hits": hits,
             "source_fields": len(schema),
+            "geometry": self.client.feature_geometry(name),
             "fields": _fields(schema),
         }
         if folder is None:
@@ -242,11 +255,12 @@ class AreaDownload:
             except (OSError, ResponseFormatError, ValueError) as exc:
                 report["warning"] = f"A helységnevek pótlása elmaradt. {exc}"
         progress("Attribútumok ellenőrzése")
+        schema = schema | {k: v for k, v in self._extras[name].items() if k not in schema}
         result = enrich(source, schema, places, plan.enrich)
         fields = _fields(result.schema, result)
         stamp = self._times[name]
         report.update(
-            source_fields=list(result.schema).index(result.key),
+            source_fields=len(schema),
             count=len(rows),
             fields=fields,
             summary=result.summary,
@@ -259,10 +273,10 @@ class AreaDownload:
             for f, out in zip(rows, result.data["features"], strict=True)
         ]
         _json(folder / f"{key}_eredeti.json", originals)
-        _csv(folder / f"{key}_mezok.csv", ["name", "type", "dbf", "unit", "populated"], fields)
+        _csv(folder / f"{key}_mezok.csv", ["name", "type", "storage", "dbf", "unit", "populated"], fields)
         progress("Fájlok írása és visszaolvasása")
         data = spatial.reproject(result.data, plan.srs) if plan.vector else result.data
-        write_layer(data, folder, key, plan.srs, plan.vector, plan.table, result.schema)
+        write_layer(data, folder, key, plan.srs, plan.vector, plan.table, result.schema, geometry=report["geometry"])
         return report
 
     def run(self, plan: Selection, *, prepare: bool, progress: Progress = lambda _: None) -> dict:

@@ -151,7 +151,12 @@ def _column_type(values: list[Any], declared: str) -> str:
 
 
 def save_geopackage(
-    geojson: dict[str, Any], path: str | Path, srs: str = WEB_MERCATOR, *, schema: dict[str, str] | None = None
+    geojson: dict[str, Any],
+    path: str | Path,
+    srs: str = WEB_MERCATOR,
+    *,
+    schema: dict[str, str] | None = None,
+    empty_geometry: str | None = None,
 ) -> int:
     gpd = _geopandas()
     pd = require("pandas", "gpkg")
@@ -176,7 +181,15 @@ def save_geopackage(
     gdf = gpd.GeoDataFrame(columns, geometry=geom)
     target = output_path(path)
     options = {"FID": reserved("fid"), "GEOMETRY_NAME": reserved("geom")}
-    gdf.to_file(target, driver="GPKG", layer=target.stem, engine="pyogrio", layer_options=options, index=False)
+    gdf.to_file(
+        target,
+        geometry_type=empty_geometry if not features else None,
+        driver="GPKG",
+        layer=target.stem,
+        engine="pyogrio",
+        layer_options=options,
+        index=False,
+    )
     return len(gdf)
 
 
@@ -321,6 +334,7 @@ def save_shapefile(
     cql_filter: str | None = None,
     *,
     schema: dict[str, str] | None = None,
+    empty_geometry: str | None = None,
 ) -> int:
     """
     Write a GeoJSON FeatureCollection of polygons to an ESRI Shapefile.
@@ -349,7 +363,7 @@ def save_shapefile(
         shape_types.add(types[geometry["type"]])
     if len(shape_types) > 1:
         raise ValueError("A Shapefile egyféle geometriát tárolhat.")
-    shape_type = next(iter(shape_types), shapefile.POLYGON)
+    shape_type = next(iter(shape_types), types.get(empty_geometry or "", shapefile.POLYGON))
 
     fields = schema if schema is not None else dict.fromkeys((key for f in features for key in properties(f)), "")
     if len(fields) > 255:

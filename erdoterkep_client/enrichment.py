@@ -57,9 +57,7 @@ def enrich(data: dict, schema: dict[str, str], places: list[dict], enabled: bool
     """Return one export-ready layer, preserving source properties and feature order."""
     features = validate_features(data)
     rows = [properties(f) for f in features]
-    fields = schema.copy()
-    for name in dict.fromkeys(name for row in rows for name in row if name not in schema):
-        fields[name] = _infer_type([row.get(name) for row in rows])
+    fields = schema | extra_fields(features, schema)
     originals = list(fields)
     units = {name: unit for name, (_, unit, _) in _MEASURES.items() if name in fields}
     if "TER" in fields:
@@ -77,6 +75,16 @@ def enrich(data: dict, schema: dict[str, str], places: list[dict], enabled: bool
         _fill(result, rows, originals, places)
         _derive(result)
     return result
+
+
+def extra_fields(features: list[dict], schema: dict[str, str]) -> dict[str, str]:
+    """Collect undeclared columns before the exact rectangle discards candidates."""
+    extras: dict[str, list] = {}
+    for feature in features:
+        for name, value in properties(feature).items():
+            if name not in schema:
+                extras.setdefault(name, []).append(value)
+    return {name: _infer_type(values) for name, values in extras.items()}
 
 
 def _infer_type(values: list) -> str:

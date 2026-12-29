@@ -35,6 +35,7 @@ def test_hits_and_download_share_filters_and_schema(monkeypatch):
     with NebihGeoServerClient() as client:
         monkeypatch.setattr(client.session, "get", get)
         assert client.feature_schema("tagok") == {"HEG": "string", "TAG": "decimal"}
+        assert client.feature_geometry("tagok") == "Geometry"
         assert client.count_features("erdotagok", bbox=(1, 2, 3, 4), cql_filter="TAG=1 OR TAG=2") == 1214
         client.get_vector("nebih:KUL_TAG", bbox=(1, 2, 3, 4), cql_filter="TAG=1 OR TAG=2")
     describe, hits, download = queries
