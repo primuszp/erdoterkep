@@ -5,6 +5,9 @@ from __future__ import annotations
 import csv
 import json
 import re
+from collections.abc import Iterable
+from decimal import Decimal
+from math import isfinite
 from pathlib import Path
 from typing import Any
 
@@ -70,23 +73,54 @@ def _table(geojson: dict[str, Any], include_geometry: bool) -> tuple[list[str], 
     return sorted({key for record in records for key in record}), records
 
 
-def save_csv(geojson: dict[str, Any], path: str | Path, include_geometry: bool = False) -> None:
-    fields, records = _table(geojson, include_geometry)
+def csv_safe(value: Any) -> Any:
+    """Neutralize spreadsheet formulas, preserving genuine negative numbers."""
+    if isinstance(value, str) and (
+        value.startswith(("\t", "\r", "\n")) or value.lstrip().startswith(("=", "+", "-", "@", "＝", "＋", "－", "＠"))
+    ):
+        return "'" + value
+    return value
+
+
+def _write_csv(path: str | Path, rows: Iterable[list[Any]]) -> None:
     with output_path(path).open("w", newline="", encoding="utf-8-sig") as handle:
-        writer = csv.DictWriter(handle, fieldnames=fields)
-        writer.writeheader()
-        writer.writerows(records)
+        writer = csv.writer(handle)
+        writer.writerows(map(csv_safe, row) for row in rows)
 
 
-def save_excel(geojson: dict[str, Any], path: str | Path, include_geometry: bool = False) -> None:
+def _excel_value(value: Any) -> Any:
+    # Excel retains at most 15 significant decimal digits in a numeric cell.
+    if type(value) in (int, float) and len(Decimal(str(value)).as_tuple().digits) > 15:
+        return str(value)
+    if isinstance(value, str) and len(value) > 32767:
+        raise ValueError("Az Excel cellája legfeljebb 32 767 karaktert tárolhat.")
+    return value
+
+
+def _write_excel(path: str | Path, rows: Iterable[list[Any]]) -> None:
     workbook = require("openpyxl", "excel").Workbook()
     sheet = workbook.active
     sheet.title = "features"
-    fields, records = _table(geojson, include_geometry)
-    sheet.append(fields)
-    for record in records:
-        sheet.append([record.get(field) for field in fields])
+    for r, row in enumerate(rows, 1):
+        for c, value in enumerate(row, 1):
+            cell = sheet.cell(r, c, _excel_value(value))
+            if isinstance(cell.value, str):
+                cell.data_type = "s"
     workbook.save(output_path(path))
+
+
+def _rows(fields: list[str], records: Iterable[dict[str, Any]]) -> Iterable[list[Any]]:
+    yield fields
+    for record in records:
+        yield [record.get(field) for field in fields]
+
+
+def save_csv(geojson: dict[str, Any], path: str | Path, include_geometry: bool = False) -> None:
+    _write_csv(path, _rows(*_table(geojson, include_geometry)))
+
+
+def save_excel(geojson: dict[str, Any], path: str | Path, include_geometry: bool = False) -> None:
+    _write_excel(path, _rows(*_table(geojson, include_geometry)))
 
 
 def save_table(geojson: dict[str, Any], path: str | Path, include_geometry: bool = False) -> None:
@@ -97,15 +131,52 @@ def save_table(geojson: dict[str, Any], path: str | Path, include_geometry: bool
     save_csv(geojson, path, include_geometry=include_geometry)
 
 
-def save_geopackage(geojson: dict[str, Any], path: str | Path, srs: str = WEB_MERCATOR) -> int:
+def _column_type(values: list[Any], declared: str) -> str:
+    kinds = {type(v) for v in values if v is not None}
+    xsd = declared.split(":")[-1].lower()
+    if kinds <= {float, int} and xsd in {"decimal", "float", "double"}:
+        return "Float64"
+    if kinds == {bool}:
+        return "boolean"
+    if kinds == {int}:
+        return "Int64"
+    if kinds and kinds <= {float, int}:
+        return "Float64"
+    if not kinds:
+        if xsd in {"integer", "int", "long", "short", "byte", "nonnegativeinteger", "positiveinteger"}:
+            return "Int64"
+        if xsd == "boolean":
+            return "boolean"
+    return "string"
+
+
+def save_geopackage(
+    geojson: dict[str, Any], path: str | Path, srs: str = WEB_MERCATOR, *, schema: dict[str, str] | None = None
+) -> int:
     gpd = _geopandas()
+    pd = require("pandas", "gpkg")
+    shape = require("shapely.geometry", "gpkg").shape
     features = validate_features(geojson)
-    if features:
-        gdf = gpd.GeoDataFrame.from_features(features, crs=srs)
-    else:
-        gdf = gpd.GeoDataFrame(geometry=[], crs=srs)
+    if schema is None:
+        schema = dict.fromkeys((key for f in features for key in properties(f)), "")
+    names = {name.lower() for name in schema}
+
+    def reserved(name: str) -> str:
+        while name in names:
+            name = "_" + name
+        return name
+
+    # Construct nullable columns directly. A float intermediate can round a large integer.
+    columns = {}
+    for name, declared in schema.items():
+        values = [properties(f).get(name) for f in features]
+        columns[name] = pd.Series(values, dtype=_column_type(values, declared))
+    geom = reserved("geometry")
+    columns[geom] = gpd.GeoSeries([shape(f["geometry"]) if f.get("geometry") else None for f in features], crs=srs)
+    gdf = gpd.GeoDataFrame(columns, geometry=geom)
     target = output_path(path)
-    gdf.to_file(target, driver="GPKG", layer=target.stem, engine="pyogrio")
+    options = {"FID": reserved("fid"), "GEOMETRY_NAME": reserved("geom")}
+    gdf.to_file(target, driver="GPKG", layer=target.stem, engine="pyogrio", layer_options=options, index=False)
     return len(gdf)
 
 
@@ -145,21 +216,34 @@ def _short_dbf_name(name: str, used: set[str]) -> str:
     return candidate
 
 
-def _shapefile_field_map(features: list[dict[str, Any]]) -> dict[str, str]:
-    names = dict.fromkeys(name for feature in features for name in properties(feature))
+def dbf_names(names: Iterable[str]) -> dict[str, str]:
     used: set[str] = set()
-    return {_short_dbf_name(name, used): name for name in names}
+    return {name: _short_dbf_name(name, used) for name in dict.fromkeys(names)}
 
 
-def _dbf_field_spec(values: list[Any]) -> tuple[str, int, int]:
+def _dbf_field_spec(name: str, values: list[Any], declared: str) -> tuple[str, int, int]:
+    kind = _column_type(values, declared)
     non_null = [value for value in values if value is not None]
-    if non_null and all(isinstance(value, bool) for value in non_null):
+    if kind == "boolean":
         return "L", 1, 0
-    if non_null and all(isinstance(value, int) and not isinstance(value, bool) for value in non_null):
+    if kind == "Int64":
+        if any(len(str(v)) > 18 for v in non_null):
+            raise ValueError(f"{name} – a szám nem fér el 18 helyen.")
         return "N", 18, 0
-    if non_null and all(isinstance(value, (int, float)) and not isinstance(value, bool) for value in non_null):
-        return "F", 24, 8
-    return "C", 254, 0
+    if kind == "Float64":
+        decimals = max((len(format(Decimal(str(v)), "f").partition(".")[2]) for v in non_null), default=8)
+        decimals = max(1, decimals)
+        for v in non_null:
+            text = format(float(v), f".{decimals}f")
+            if not isfinite(v) or len(text) > 24 or float(text) != v:
+                raise ValueError(f"{name} – a szám nem tárolható pontosan 24 helyen.")
+        return "F", 24, decimals
+    if declared and any(not isinstance(v, str) for v in non_null):
+        raise ValueError(f"{name} – eltérő vagy összetett adattípusok a szövegmezőben.")
+    size = max((len(str(_dbf_value(v)).encode("utf-8")) for v in non_null), default=1)
+    if size > 254:
+        raise ValueError(f"{name} – a szöveg {size} UTF-8 bájt, a határ 254.")
+    return "C", max(1, size), 0
 
 
 def _dbf_value(value: Any) -> Any:
@@ -169,6 +253,17 @@ def _dbf_value(value: Any) -> Any:
 
 
 _KNOWN_PRJ = {
+    # EPSG:23700 in ESRI WKT1, also usable without pyproj in the shp-only installation.
+    "23700": (
+        'PROJCS["Hungarian_1972_Egyseges_Orszagos_Vetuleti",GEOGCS["GCS_Hungarian_1972",'
+        'DATUM["D_Hungarian_1972",SPHEROID["GRS_1967",6378160.0,298.247167427]],'
+        'PRIMEM["Greenwich",0.0],UNIT["Degree",0.0174532925199433]],'
+        'PROJECTION["Hotine_Oblique_Mercator_Azimuth_Center"],'
+        'PARAMETER["False_Easting",650000.0],PARAMETER["False_Northing",200000.0],'
+        'PARAMETER["Scale_Factor",0.99993],PARAMETER["Azimuth",90.0],'
+        'PARAMETER["Longitude_Of_Center",19.0485717777778],'
+        'PARAMETER["Latitude_Of_Center",47.1443937222222],UNIT["Meter",1.0]]'
+    ),
     "3857": (
         'PROJCS["WGS 84 / Pseudo-Mercator",GEOGCS["WGS 84",'
         'DATUM["WGS_1984",SPHEROID["WGS 84",6378137,298.257223563]],'
@@ -188,7 +283,7 @@ _KNOWN_PRJ = {
 }
 
 
-def _write_prj(shp_path: Path, srs: str) -> None:
+def write_prj(shp_path: Path, srs: str) -> None:
     epsg = srs.upper().replace("EPSG:", "")
     prj = _KNOWN_PRJ.get(epsg, f'LOCAL_CS["{srs}"]')
     shp_path.with_suffix(".prj").write_text(prj, encoding="ascii")
@@ -224,55 +319,87 @@ def save_shapefile(
     srs: str = WEB_MERCATOR,
     bbox: BBox | None = None,
     cql_filter: str | None = None,
+    *,
+    schema: dict[str, str] | None = None,
 ) -> int:
     """
     Write a GeoJSON FeatureCollection of polygons to an ESRI Shapefile.
 
     DBF field names are shortened to the 10-character limit; the original
-    names are preserved in a sidecar ``*_metadata.json`` file.
+    names are preserved in a sidecar ``*_metadata.json`` file. GIS packages
+    pass their own schema and store the mapping in the package field list.
     """
     shapefile = require("shapefile", "shp")
     features = validate_features(data)
-    # Check every geometry before opening (and truncating) a previous export.
+    types = {"Polygon": shapefile.POLYGON, "MultiPolygon": shapefile.POLYGON}
+    if schema is not None:
+        types.update(
+            Point=shapefile.POINT,
+            MultiPoint=shapefile.MULTIPOINT,
+            LineString=shapefile.POLYLINE,
+            MultiLineString=shapefile.POLYLINE,
+        )
+    shape_types = set()
     for feature in features:
         geometry = feature.get("geometry")
-        if geometry is not None and (
-            not isinstance(geometry, dict)
-            or geometry.get("type") not in {"Polygon", "MultiPolygon"}
-            or not geometry.get("coordinates")
-        ):
-            raise ValueError("Shapefile export requires non-empty Polygon/MultiPolygon geometries or null")
-    field_map = _shapefile_field_map(features)
+        if geometry is None:
+            continue
+        if not isinstance(geometry, dict) or geometry.get("type") not in types or not geometry.get("coordinates"):
+            raise ValueError("Üres vagy nem támogatott Shapefile-geometria.")
+        shape_types.add(types[geometry["type"]])
+    if len(shape_types) > 1:
+        raise ValueError("A Shapefile egyféle geometriát tárolhat.")
+    shape_type = next(iter(shape_types), shapefile.POLYGON)
+
+    fields = schema if schema is not None else dict.fromkeys((key for f in features for key in properties(f)), "")
+    if len(fields) > 255:
+        raise ValueError(f"{len(fields)} mező helyett legfeljebb 255 fér a DBF-be.")
+    names = dbf_names(fields)
+    specs = {
+        names[name]: _dbf_field_spec(name, [properties(f).get(name) for f in features], declared)
+        for name, declared in fields.items()
+    }
     shp_path = output_path(shapefile_path(Path(path), layer))
 
-    with shapefile.Writer(str(shp_path), shapeType=shapefile.POLYGON, encoding="utf-8") as writer:
-        if not field_map:
+    # pyshp 3 appends to existing paths. Truncate only after preflighting all fields.
+    with (
+        shp_path.open("w+b") as shp,
+        shp_path.with_suffix(".shx").open("w+b") as shx,
+        shp_path.with_suffix(".dbf").open("w+b") as dbf,
+        shapefile.Writer(shp=shp, shx=shx, dbf=dbf, shapeType=shape_type, encoding="utf-8") as writer,
+    ):
+        if not fields:
             writer.field("FID", "N", size=18)
-        for short_name, original_name in field_map.items():
-            values = [properties(feature).get(original_name) for feature in features]
-            field_type, size, decimal = _dbf_field_spec(values)
+        for short_name, (field_type, size, decimal) in specs.items():
             writer.field(short_name, field_type, size=size, decimal=decimal)
 
         for index, feature in enumerate(features, start=1):
             geometry = feature.get("geometry")
             if geometry is None:
                 writer.null()
+            elif geometry["type"] == "Point":
+                writer.point(*geometry["coordinates"])
             else:
                 # The GeoJSON writer also converts ring orientation to the ESRI convention.
                 writer.shape(geometry)
             props = properties(feature)
-            values = [_dbf_value(props.get(name)) for name in field_map.values()]
+            # pyshp 3 stringifies None in character fields, even truncating it to "N".
+            values = [
+                "" if props.get(name) is None and specs[short][0] == "C" else _dbf_value(props.get(name))
+                for name, short in names.items()
+            ]
             writer.record(*(values or [index]))
 
-    _write_prj(shp_path, srs)
+    write_prj(shp_path, srs)
     shp_path.with_suffix(".cpg").write_text("UTF-8", encoding="ascii")
-    _write_shapefile_metadata(
-        shp_path=shp_path,
-        layer=layer,
-        srs=srs,
-        bbox=bbox,
-        cql_filter=cql_filter,
-        field_map=field_map,
-        feature_count=len(features),
-    )
+    if schema is None:
+        _write_shapefile_metadata(
+            shp_path=shp_path,
+            layer=layer,
+            srs=srs,
+            bbox=bbox,
+            cql_filter=cql_filter,
+            field_map={short: original for original, short in names.items()},
+            feature_count=len(features),
+        )
     return len(features)
