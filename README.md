@@ -34,6 +34,7 @@ python -m pip install .
 | `excel` | `.xlsx` attribute table export | `openpyxl` |
 | `shp` | Shapefile export | `pyshp` |
 | `gpkg` | GeoPackage export | `geopandas`, `pyogrio` |
+| `gui` | Local Hungarian map and checked GIS bundles | `eov`, `excel`, `shp`, `gpkg`, Flask, Shapely, Pillow |
 | `all` | everything above | — |
 
 ```powershell
@@ -56,6 +57,51 @@ python -m ruff format --check erdoterkep_client tests
 python -m mypy erdoterkep_client
 python -m build
 ```
+
+## Local map downloader
+
+From a checkout, install the GUI and start it in your browser.
+
+```sh
+python -m pip install ".[gui]"
+erdoterkep-gui
+```
+
+The server listens on 127.0.0.1 with a random port and a per-launch key. Use
+`erdoterkep-gui --no-browser` to print the private launch link instead. Stop it
+with Ctrl+C. The browser loads OpenStreetMap tiles unless you turn off **OSM**.
+The map view and selected area are sent to the respective map and data services.
+The frontend ships with OpenLayers 10.11.0 and proj4js 2.23.1 under their
+included licenses. No Node installation is needed.
+
+1. Zoom in and choose **Téglalap**. Drag inside the rectangle to move it or
+   drag an edge to resize it. You can also enter two EOV corners in Y, X order
+   and click **Koordináták alkalmazása**. Try **Borsodbóta mintaterület** for a small example.
+2. Select layers under **Összes réteg**. Checkboxes select exports and eye
+   buttons control map overlays independently. Styles sharing a WFS layer share
+   one data file. The preview lists candidates, fields and planned files.
+3. Choose SHP, GeoPackage or WGS84 GeoJSON, optionally XLSX or CSV, and/or a
+   georeferenced EOV PNG. An image alone has no feature attributes. Use
+   **Csomag előkészítése** to filter, export and verify, then **ZIP letöltése**.
+   The final count includes complete geometries touching the EOV rectangle.
+   Objects outside it can occur in the initial Web Mercator bounding box.
+
+Every vector and table includes all source fields, even entirely null columns.
+Read `metadata.json` for the query, counts, CRS and join keys. Each layer has a
+`*_mezok.csv` field dictionary and `*_eredeti.json` original properties keyed
+to the export. DBF names are limited to ten characters and blank text can be
+indistinguishable from null. Use GeoPackage for full names and typed nulls.
+If a DBF value would be truncated, the export stops. Spreadsheet-sensitive CSV
+strings are escaped, and XLSX stores high-precision numbers as text when needed.
+
+With **Ellenőrizhető hiányok pótlása** enabled, separate fields hold verified
+hectare values, unambiguous place names matched by code, parsed measurements
+and full-polygon EOV areas and perimeters where available. Original values
+stay intact. See `potlasok.csv` for the source, method and unresolved cases.
+The downloader refuses incomplete WFS responses, invalid geometries and more
+than 10,000 candidates per source. Reduce the selection if needed. Retrying
+reuses successful WFS layers for the same rectangle. **Frissítés** refetches
+the data. Cancellation takes effect between operations.
 
 ## Quick Python example
 

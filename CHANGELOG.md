@@ -2,6 +2,9 @@
 
 ## Kiadás előtt
 
+- Az opcionális `gui` csomag `erdoterkep-gui` parancsa helyi, magyar nyelvű térképes letöltőt indít. EOV-téglalap, kereshető rétegek, mezőlista és ellenőrzött ZIP-export érhető el.
+- A térképes export minden forrásmezőt megőriz. Az igazolható pótlások és számított értékek külön oszlopokba és naplóba kerülnek. A képekhez EOV-illesztés készül.
+
 - A CLI közös GeoJSON-válaszból készíti az exportot, a táblázatot és az ábrát. A `--both` figyelembe veszi a vektorformátumot, az ütköző kimeneti útvonalakat a program elutasítja.
 - A WFS a térbeli és a CQL-szűrést egy feltételbe vonja össze. A geometriamező nevét a kliens rétegenként egyszer kéri le.
 - Közös WMS-paraméterezés és stílusválasztás, helyes képpontok a térkép szélén, javított OSM-illesztés és JPEG-ábrázolás.
