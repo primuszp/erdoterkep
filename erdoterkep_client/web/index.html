@@ -1,0 +1,192 @@
+<!doctype html>
+<html lang="hu">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Erdőtérkép · Térképes letöltés</title>
+    <link rel="stylesheet" href="/static/ol.css" />
+    <link rel="stylesheet" href="/static/app.css" />
+    <script defer src="/static/proj4.js"></script>
+    <script defer src="/static/ol.js"></script>
+    <script defer src="/static/app.js"></script>
+  </head>
+  <body>
+    <svg aria-hidden="true" width="0" height="0" style="position: absolute">
+      <defs>
+        <symbol id="tree" viewBox="0 0 32 32">
+          <path d="M16 3 8 14h4L5 23h22l-7-9h4L16 3Zm0 20v6M11 29h10" />
+        </symbol>
+        <symbol id="box" viewBox="0 0 24 24">
+          <path d="M8 3H3v5m13-5h5v5M3 16v5h5m8 0h5v-5M11 3h2m-2 18h2M3 11v2m18-2v2" />
+        </symbol>
+        <symbol id="move" viewBox="0 0 24 24">
+          <path d="M12 2v20M2 12h20M9 5l3-3 3 3m4 4 3 3-3 3m-4 4-3 3-3-3m-4-4-3-3 3-3" />
+        </symbol>
+        <symbol id="undo" viewBox="0 0 24 24"><path d="M4 10a8 8 0 1 1 1 7M4 4v6h6" /></symbol>
+        <symbol id="layer" viewBox="0 0 24 24">
+          <path d="m2 8 10-5 10 5-10 5zM2 12l10 5 10-5M2 16l10 5 10-5" />
+        </symbol>
+        <symbol id="download" viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5" /></symbol>
+        <symbol id="eye" viewBox="0 0 24 24">
+          <path d="M2 12Q12 -3 22 12Q12 27 2 12Z" />
+          <circle cx="12" cy="12" r="3" />
+        </symbol>
+        <symbol id="off" viewBox="0 0 24 24">
+          <path d="M3 3l18 18M9 5Q17 3 22 12L19 16M5 8 2 12Q8 21 16 18" />
+        </symbol>
+        <symbol id="expand" viewBox="0 0 24 24">
+          <path d="M3 9V3h6m6 0h6v6m0 6v6h-6m-6 0H3v-6" />
+          <circle cx="12" cy="12" r="3" />
+        </symbol>
+      </defs>
+    </svg>
+    <header>
+      <div class="row">
+        <svg class="icon"><use href="#tree" /></svg><strong>Erdőtérkép</strong><span>GIS-letöltő</span>
+      </div>
+      <div class="row">
+        <span class="local">Helyi alkalmazás</span><button id="sample">Borsodbóta mintaterület</button>
+      </div>
+    </header>
+    <main>
+      <section id="mapPane" aria-label="Térkép">
+        <div id="map" tabindex="0" aria-label="Nagyítható térkép"></div>
+        <div class="tools">
+          <div class="group">
+            <button id="pan" aria-pressed="true">
+              <svg class="icon"><use href="#move" /></svg>Mozgatás
+            </button>
+            <button id="draw" aria-pressed="false">
+              <svg class="icon"><use href="#box" /></svg>Téglalap
+            </button>
+          </div>
+          <button id="home" title="Magyarország nézet" aria-label="Magyarország nézet">
+            <svg class="icon"><use href="#undo" /></svg>
+          </button>
+          <button id="basemap" title="OSM-alaptérkép ki/be" aria-pressed="true">
+            <svg class="icon"><use href="#layer" /></svg>OSM
+          </button>
+        </div>
+        <div class="north" aria-hidden="true">
+          É
+          <div></div>
+        </div>
+        <div class="caption">
+          <strong id="dimensions">Jelölj ki egy területet</strong>
+          <div id="guide">Nagyíts a térképre, majd válaszd a Téglalap eszközt.</div>
+        </div>
+        <div id="mapWarning" role="status" hidden></div>
+        <div class="coordinate">EOV · EPSG:23700 <span id="pointer"></span></div>
+      </section>
+      <aside>
+        <div class="scroll">
+          <h1>Adatok letöltése</h1>
+          <section>
+            <div class="between">
+              <h2><span>1</span>Kijelölt terület</h2>
+              <button class="link" id="clear" disabled>Törlés</button>
+            </div>
+            <form id="coordinates">
+              <span></span><span>Y · kelet (m)</span><span>X · észak (m)</span> <span>Bal felső</span
+              ><input
+                id="left"
+                aria-label="Bal felső Y"
+                placeholder="749957"
+                required
+                inputmode="decimal"
+              /><input id="top" aria-label="Bal felső X" placeholder="319441" required inputmode="decimal" />
+              <span>Jobb alsó</span
+              ><input
+                id="right"
+                aria-label="Jobb alsó Y"
+                placeholder="750289"
+                required
+                inputmode="decimal"
+              /><input
+                id="bottom"
+                aria-label="Jobb alsó X"
+                placeholder="318868"
+                required
+                inputmode="decimal"
+              />
+              <button class="link" type="submit">
+                <svg class="icon"><use href="#expand" /></svg>Koordináták alkalmazása
+              </button>
+            </form>
+            <p class="note">A határt metsző elemek teljes geometriával kerülnek a csomagba.</p>
+          </section>
+          <section>
+            <div class="between">
+              <h2><span>2</span>Rétegek és adatmezők</h2>
+              <button class="link" id="pick">Összes réteg</button>
+            </div>
+            <div id="chosen"></div>
+            <div class="between muted">
+              <span>☑ Export</span
+              ><span
+                ><svg class="icon"><use href="#eye" /></svg> Térképi láthatóság</span
+              >
+            </div>
+            <button id="fields" class="link" disabled>Minden attribútum bekerül</button>
+            <label class="row"
+              ><input id="enrich" type="checkbox" checked />Ellenőrizhető hiányok pótlása</label
+            >
+            <p class="note">
+              Az eredeti adatok megmaradnak. A pótlások külön mezőt és forrásjelölést kapnak.
+            </p>
+          </section>
+          <section id="outputs" tabindex="-1">
+            <h2><span>3</span>Fájlok és vetület</h2>
+            <label class="field"
+              >Vektor<select id="vector">
+                <option value="shp">ESRI Shapefile (.shp)</option>
+                <option value="gpkg">GeoPackage (.gpkg)</option>
+                <option value="geojson">GeoJSON (.geojson)</option>
+                <option value="">Nem kérek vektort</option>
+              </select></label
+            >
+            <label class="field"
+              >Vetület<select id="srs">
+                <option value="EPSG:23700">EOV · EPSG:23700</option>
+                <option value="EPSG:4326">WGS 84 · EPSG:4326</option>
+                <option value="EPSG:3857">Web Mercator · EPSG:3857</option>
+              </select></label
+            >
+            <label class="field"
+              >Táblázat<select id="table">
+                <option value="xlsx">Excel (.xlsx)</option>
+                <option value="csv">CSV (.csv)</option>
+                <option value="">Nem kérek táblázatot</option>
+              </select></label
+            >
+            <label class="row"
+              ><input id="raster" type="checkbox" />Térképkép <small>PNG + PGW + PRJ · EOV</small></label
+            >
+            <p class="note" id="formatNote"></p>
+          </section>
+        </div>
+        <div class="out">
+          <div class="between">
+            <strong id="total">Nincs kijelölés</strong
+            ><button class="link" id="refresh" disabled>Frissítés</button>
+          </div>
+          <button class="link" id="formats" title="Fájlok és vetület beállítása">Formátumok</button>
+          <div id="status" role="status" aria-live="polite">A térkép betöltése…</div>
+          <div class="between">
+            <button class="primary" id="prepare" disabled>Csomag előkészítése</button
+            ><button id="cancel" hidden>Megszakítás</button>
+          </div>
+        </div>
+      </aside>
+    </main>
+    <dialog id="dialog">
+      <div class="between">
+        <h2 id="heading"></h2>
+        <button id="close" aria-label="Bezárás">✕</button>
+      </div>
+      <input type="search" id="filter" placeholder="Keresés…" aria-label="Keresés" />
+      <div id="contents"></div>
+      <button class="primary" id="confirm">Kész</button>
+    </dialog>
+  </body>
+</html>

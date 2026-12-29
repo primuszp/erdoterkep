@@ -39,11 +39,13 @@ plot = ["matplotlib>=3.8", "pillow>=10.0"]
 excel = ["openpyxl>=3.1"]
 shp = ["pyshp>=2.3"]
 gpkg = ["geopandas", "pyogrio"]
-all = ["erdoterkep-client[eov,plot,excel,shp,gpkg]"]
+gui = ["erdoterkep-client[eov,excel,shp,gpkg]", "flask>=3.1", "shapely>=2", "pillow>=10"]
+all = ["erdoterkep-client[gui,plot]"]
 dev = ["ruff>=0.9", "build>=1.2", "pytest>=8.0", "mypy>=1.13", "types-requests"]
 
 [project.scripts]
 erdoterkep = "erdoterkep_client:main"
+erdoterkep-gui = "erdoterkep_client.gui:main"
 
 [project.urls]
 Homepage = "https://github.com/primusz/erdoterkep"
@@ -51,10 +53,10 @@ Source = "https://github.com/primusz/erdoterkep"
 Erdoterkep = "https://erdoterkep.nebih.gov.hu/"
 
 [tool.setuptools]
-packages = ["erdoterkep_client"]
+packages = ["erdoterkep_client", "erdoterkep_client.web"]
 
 [tool.setuptools.package-data]
-erdoterkep_client = ["py.typed"]
+erdoterkep_client = ["py.typed", "web/*"]
 
 [tool.mypy]
 python_version = "3.10"
