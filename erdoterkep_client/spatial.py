@@ -13,9 +13,8 @@ from .geojson_utils import validate_features
 from .models import WEB_MERCATOR, BBox, validate_bbox
 
 
-def select_features(data: dict[str, Any], bbox: BBox) -> dict[str, Any]:
-    """Project EPSG:3857 candidates to EOV and keep whole intersecting features."""
-    validate_bbox(bbox)
+def check_web_mercator(data: dict[str, Any]) -> None:
+    """Reject a conflicting CRS before assembling WFS results."""
     if data.get("crs") is not None:
         pyproj = require("pyproj", "eov")
         try:
@@ -25,6 +24,12 @@ def select_features(data: dict[str, Any], bbox: BBox) -> dict[str, Any]:
                 raise ValueError
         except (KeyError, TypeError, ValueError, pyproj.exceptions.CRSError) as exc:
             raise ResponseFormatError("A WFS-válasz vetülete eltér a kért EPSG:3857 vetülettől.") from exc
+
+
+def select_features(data: dict[str, Any], bbox: BBox) -> dict[str, Any]:
+    """Project EPSG:3857 candidates to EOV and keep whole intersecting features."""
+    validate_bbox(bbox)
+    check_web_mercator(data)
     return _project(data, projection.web_mercator_to_eov, bbox)
 
 

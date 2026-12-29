@@ -47,11 +47,11 @@ class Server:
     def feature_schema(self, layer):
         return {"TER": "decimal", "TERULET": "string", "EMPTY": "string", "CODE": "string"}
 
-    def count_features(self, layer, *, bbox):
+    def count_features(self, layer, *, bbox, bbox_srs):
         self.hits.append(layer)
         return 2 if self.limit and layer == "KUL_TAG" else 1
 
-    def get_vector(self, layer, *, bbox, max_features):
+    def get_vector(self, layer, *, bbox, bbox_srs, max_features):
         self.vectors.append(layer)
         ring = [
             eov_to_web_mercator(750000 + x, 319000 + y) for x, y in [(0, 0), (100, 0), (100, 100), (0, 100), (0, 0)]
@@ -185,13 +185,19 @@ def test_lookup_outage_keeps_originals_with_warning(monkeypatch):
     assert job.archive
 
 
-def test_over_limit_never_starts_download(monkeypatch):
+def test_unsplittable_area_stops_after_bounded_attempts(monkeypatch):
     c = Server()
     monkeypatch.setattr(c, "count_features", lambda *a, **kw: 10001)
+
+    def capped(*a, **kw):
+        c.vectors.append(kw["bbox"])
+        return {"features": [{}], "numberMatched": 10001}
+
+    monkeypatch.setattr(c, "get_vector", capped)
     job = AreaDownload(c, tuple(BBOX))
     with pytest.raises(ValueError, match="kisebb területet"):
         job.run(selection(), prepare=True)
-    assert not c.vectors and not job.archive
+    assert 1 < len(c.vectors) < 10 and not job.archive
 
 
 def test_keep_candidate_only_attributes(monkeypatch):
@@ -250,3 +256,173 @@ def test_empty_point_layer_preserves_schema(monkeypatch, fmt, tmp_path):
         z.extractall(tmp_path)
     assert pyogrio.read_info(tmp_path / ("tuz_cim." + fmt))["geometry_type"] == "Point"
     assert report["layers"][0]["fields"][0]["storage"] == "string"
+
+
+class Tiles(Server):
+    """Two identical boundary records have different, request-local WFS IDs."""
+
+    def __init__(self, bbox=BBOX):
+        super().__init__()
+        self.bounds = tuple(bbox)
+        x, y, r, t = self.bounds
+        self.mid = (y + t) / 2
+        self.points = [
+            ((x + r) / 2, (y + self.mid) / 2),
+            ((x + r) / 2, self.mid),
+            ((x + r) / 2, self.mid),
+            ((x + r) / 2, (t + self.mid) / 2),
+        ]
+        self.inconsistent = False
+        self.capped = False
+
+    def rows(self, bbox):
+        return [xy for xy in self.points if bbox[0] <= xy[0] <= bbox[2] and bbox[1] <= xy[1] <= bbox[3]]
+
+    def count_features(self, layer, *, bbox, bbox_srs):
+        self.hits.append(bbox)
+        return len(self.rows(bbox))
+
+    def get_vector(self, layer, *, bbox, bbox_srs, max_features):
+        self.vectors.append(bbox)
+        rows = self.rows(bbox)
+        assert bbox_srs == "EPSG:23700"
+        limit = min(3, max_features) if self.capped else max_features
+        return {
+            "type": "FeatureCollection",
+            "numberMatched": len(rows),
+            "numberReturned": min(limit, len(rows)),
+            "features": [
+                {
+                    "type": "Feature",
+                    "id": f"{len(self.vectors)}-{i}",
+                    "geometry": {"type": "Point", "coordinates": eov_to_web_mercator(*xy)},
+                    "properties": {"CODE": "changed" if self.inconsistent and bbox[1] == self.mid else "001"},
+                }
+                for i, xy in enumerate(rows[:limit])
+            ],
+        }
+
+
+@pytest.mark.parametrize("reason", ["count", "server_cap", "span"])
+def test_split_merge_repeated_boundary_records(monkeypatch, reason):
+    from erdoterkep_client import area
+
+    c = Tiles()
+    if reason == "count":
+        monkeypatch.setattr(area, "MAX_FEATURES", 3)
+    if reason == "span":
+        monkeypatch.setattr(area, "MAX_TILE_SPAN", 400)
+    c.capped = reason == "server_cap"
+    job = AreaDownload(c, tuple(BBOX))
+    plan = selection(enrich=False)
+    preview = job.run(plan, prepare=False)
+    assert not c.vectors and preview["layers"][0]["hits"] == 4
+    events = []
+    report = job.run(plan, prepare=True, progress=events.append)
+    info = report["layers"][0]
+    assert info["tiles"] == 2 and info["duplicates_removed"] == 2
+    assert info["hits"] == info["count"] == 4
+    assert len(c.vectors) == 2 + int(c.capped)
+    assert c.vectors[-2][3] == c.vectors[-1][1] == c.mid
+    assert any("egyesítés" in msg.lower() for msg in events)
+    with ZipFile(io.BytesIO(job.archive)) as z:
+        records = json.loads(z.read("erdoreszletek_eredeti.json"))
+        assert [r["key"] for r in records] == [1, 2, 3, 4]
+        assert len(z.read("erdoreszletek.csv").splitlines()) == 5
+        assert len(json.loads(z.read("erdoreszletek.geojson"))["features"]) == 4
+    assert job.run(plan, prepare=True)["layers"][0] == info
+    assert len(c.vectors) == 2 + int(c.capped)
+
+
+def test_merge_refuses_changed_boundary_features(monkeypatch):
+    from erdoterkep_client import area
+
+    monkeypatch.setattr(area, "MAX_FEATURES", 3)
+    c = Tiles()
+    c.inconsistent = True
+    job = AreaDownload(c, tuple(BBOX))
+    with pytest.raises(ValueError, match="egyesítés"):
+        job.run(selection(), prepare=True)
+    assert not job.archive
+    c.inconsistent = False
+    assert job.run(selection(), prepare=True)["verified"]
+
+
+def test_raster_mosaic_uses_exact_pixel_boundaries(monkeypatch):
+    c = Server()
+    requests = []
+
+    def draw(key, bbox, *, width, height, srs, image_format):
+        requests.append((bbox, width, height))
+        buf = io.BytesIO()
+        Image.new("RGBA", (width, height), (len(requests), 22, 33, 124)).save(buf, "PNG")
+        return buf.getvalue()
+
+    monkeypatch.setattr(c, "get_raster", draw)
+    bbox = [700000, 300000, 701601, 301602]
+    job = AreaDownload(c, tuple(bbox))
+    report = job.run(selection(bbox=bbox, layers=["erdoreszletek"], vector="", table="", raster=True), prepare=True)
+    assert report["images"][0]["tiles"] == 4
+    assert len(requests) == 4
+    assert requests[0][0][2] == requests[1][0][0]
+    assert requests[0][0][1] == requests[2][0][3]
+    assert all(w <= 1600 and h <= 1600 for _, w, h in requests)
+    with ZipFile(io.BytesIO(job.archive)) as z:
+        image = Image.open(io.BytesIO(z.read("erdoreszletek.png")))
+        assert image.size == (1601, 1602)
+        assert [image.getpixel(p) for p in [(0, 0), (1600, 0), (0, 1601), (1600, 1601)]] == [
+            (i, 22, 33, 124) for i in range(1, 5)
+        ]
+        assert list(map(float, z.read("erdoreszletek.pgw").splitlines())) == [1, 0, 0, -1, 700000.5, 301601.5]
+
+
+def test_capped_hits_use_total_matches_and_eov_query(monkeypatch):
+    from requests import Response
+
+    from erdoterkep_client import area
+    from erdoterkep_client.client import NebihGeoServerClient
+
+    c = Tiles()
+    monkeypatch.setattr(area, "MAX_FEATURES", 3)
+    with NebihGeoServerClient() as client:
+
+        def get(url, *, params, timeout):
+            assert params["srsName"] == "EPSG:3857"
+            assert params["bbox"].endswith(",EPSG:23700")
+            coords = tuple(map(float, params["bbox"].split(",")[:4]))
+            assert BBOX[0] <= coords[0] < coords[2] <= BBOX[2]
+            response = Response()
+            response.status_code = 200
+            if params.get("resultType") == "hits":
+                response._content = b'<FeatureCollection numberOfFeatures="3"/>'
+            else:
+                data = c.get_vector("", bbox=coords, max_features=params["maxFeatures"], bbox_srs="EPSG:23700")
+                response._content = json.dumps(data).encode()
+            return response
+
+        monkeypatch.setattr(client.session, "get", get)
+        monkeypatch.setattr(client, "feature_schema", c.feature_schema)
+        monkeypatch.setattr(client, "feature_geometry", c.feature_geometry)
+        job = AreaDownload(client, tuple(BBOX))
+        assert job.run(selection(), prepare=False)["layers"][0]["hits"] == 4
+        info = job.run(selection(), prepare=True)["layers"][0]
+        assert info["tiles"] == 2 and info["count"] == 4
+
+
+def test_cancel_before_second_tile_leaves_no_download(monkeypatch):
+    from concurrent.futures import CancelledError
+
+    from erdoterkep_client import area
+
+    monkeypatch.setattr(area, "MAX_FEATURES", 3)
+    c = Tiles()
+    job = AreaDownload(c, tuple(BBOX))
+
+    def stop_after_one(message):
+        if c.vectors:
+            raise CancelledError
+
+    with pytest.raises(CancelledError):
+        job.run(selection(), prepare=True, progress=stop_after_one)
+    assert len(c.vectors) == 1
+    assert job.archive is None

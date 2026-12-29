@@ -374,6 +374,17 @@ function start(catalog) {
                 " oszlop összesen",
             ),
           );
+          if (l.tiles > 1)
+            contents.append(
+              element(
+                "p",
+                number(l.tiles) +
+                  " rész egyesítve · " +
+                  number(l.duplicates_removed) +
+                  " ismételt találat kiszűrve",
+                "note",
+              ),
+            );
           if (l.warning) contents.append(element("p", l.warning, "note"));
           if (report.enrich) {
             const s = l.summary;
@@ -394,7 +405,18 @@ function start(catalog) {
           }
         }
         for (const img of report.images)
-          contents.append(element("h3", img.file + " · " + img.width + " × " + img.height + " px · EOV"));
+          contents.append(
+            element(
+              "h3",
+              img.file +
+                " · " +
+                img.width +
+                " × " +
+                img.height +
+                " px · EOV" +
+                (img.tiles > 1 ? " · " + img.tiles + " részből" : ""),
+            ),
+          );
         contents.append(element("p", $("formatNote").textContent, "note"));
         contents.append(
           element("h3", report.files.length + " fájl a ZIP-ben"),
@@ -542,9 +564,11 @@ function start(catalog) {
           statusText(
             prepare
               ? "A fájlok ellenőrzése sikerült."
-              : report.layers.length
-                ? "A pontos metszést az előkészítéskor ellenőrizzük."
-                : "A képekhez EOV-illesztés készül.",
+              : report.split_images || report.layers.some((l) => l.split_planned)
+                ? "A területet részenként töltjük le, majd rétegenként egyesítjük."
+                : report.layers.length
+                  ? "A pontos metszést az előkészítéskor ellenőrizzük."
+                  : "A képekhez EOV-illesztés készül.",
           );
           if (prepare) summary();
           return;

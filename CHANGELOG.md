@@ -2,6 +2,8 @@
 
 ## Kiadás előtt
 
+- A térképes letöltő automatikusan felosztja a nagy kijelöléseket. Ellenőrzi a NÉBIH teljes találatszámát, kiszűri az átfedő találatokat, és a térképképeket EOV szerint illeszti össze.
+
 - Az opcionális `gui` csomag `erdoterkep-gui` parancsa helyi, magyar nyelvű térképes letöltőt indít. EOV-téglalap, kereshető rétegek, mezőlista és ellenőrzött ZIP-export érhető el.
 - A térképes export minden forrásmezőt megőriz. Az igazolható pótlások és számított értékek külön oszlopokba és naplóba kerülnek. A képekhez EOV-illesztés készül.
 

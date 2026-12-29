@@ -84,7 +84,7 @@ included licenses. No Node installation is needed.
    georeferenced EOV PNG. An image alone has no feature attributes. Use
    **Csomag előkészítése** to filter, export and verify, then **ZIP letöltése**.
    The final count includes complete geometries touching the EOV rectangle.
-   Objects outside it can occur in the initial Web Mercator bounding box.
+   The server can return extra candidates before exact intersection filtering.
 
 Every vector and table includes all source fields, even entirely null columns.
 Read `metadata.json` for the query, counts, CRS and join keys. Each layer has a
@@ -99,10 +99,26 @@ With **Ellenőrizhető hiányok pótlása** enabled, separate fields hold verifi
 hectare values, unambiguous place names matched by code, parsed measurements
 and full-polygon EOV areas and perimeters where available. Original values
 stay intact. See `potlasok.csv` for the source, method and unresolved cases.
-The downloader refuses incomplete WFS responses, invalid geometries and more
-than 10,000 candidates per source. Reduce the selection if needed. Retrying
-reuses successful WFS layers for the same rectangle. **Frissítés** refetches
-the data. Cancellation takes effect between operations.
+
+Large selections are split automatically. The downloader sends EOV bounds
+and requests Web Mercator geometries. When the public service reports its
+15-record hit limit, the preview checks the full GeoJSON match count. The
+downloader bisects the longer side for dense layers and wide selections,
+then subdivides partial responses until each part is complete. It matches
+overlaps by full geometry and original attributes because WFS identifiers
+can change between calls. Equal records present together in one part retain
+their multiplicity. Each merge must match its parent count before export.
+
+You receive one dataset per source and one PNG per selected map style.
+PNG tiles are at most 1,600 pixels per side. The merged image uses about
+one metre per pixel up to 6,400 pixels on its longest side, then coarser
+pixels to bound memory use. Labels are rendered separately on each tile.
+The summary and `metadata.json` record the part and overlap counts.
+
+If subdivision cannot establish completeness or a geometry is invalid, no
+partial ZIP is offered. Cancellation takes effect between requests. Retrying
+reuses complete WFS layers for the same rectangle. **Frissítés** refetches
+the data. Final layers and the archive still need to fit in memory.
 
 ## Quick Python example
 

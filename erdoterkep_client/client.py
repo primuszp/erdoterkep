@@ -198,27 +198,38 @@ class NebihGeoServerClient(AbstractContextManager["NebihGeoServerClient"]):
 
     # -- WFS vector access --
 
-    def _feature_params(self, layer: str, bbox: BBox | None, srs: str, cql_filter: str | None) -> dict[str, Any]:
+    def _feature_params(
+        self, layer: str, bbox: BBox | None, srs: str, cql_filter: str | None, bbox_srs: str | None = None
+    ) -> dict[str, Any]:
         catalog.require_capability(layer, "vector")
         params = self._wfs_params("GetFeature", layer)
         params["srsName"] = srs
         if bbox is not None:
             validate_bbox(bbox)
+            bbox_srs = bbox_srs or srs
             if cql_filter:
                 # GeoServer rejects separate BBOX and CQL_FILTER parameters.
                 geometry, _, _ = self._feature_type(params["typeName"])
                 field = geometry.replace('"', '""')
-                crs = srs.replace("'", "''")
+                crs = bbox_srs.replace("'", "''")
                 cql_filter = f"""BBOX("{field}",{self.bbox_string(bbox)},'{crs}') AND ({cql_filter})"""
             else:
-                params["bbox"] = self.bbox_string(bbox, srs)
+                params["bbox"] = self.bbox_string(bbox, bbox_srs)
         if cql_filter:
             params["CQL_FILTER"] = cql_filter
         return params
 
-    def count_features(self, layer: str, *, bbox: BBox, srs: str = WEB_MERCATOR, cql_filter: str | None = None) -> int:
+    def count_features(
+        self,
+        layer: str,
+        *,
+        bbox: BBox,
+        srs: str = WEB_MERCATOR,
+        bbox_srs: str | None = None,
+        cql_filter: str | None = None,
+    ) -> int:
         """Get the server's WFS hit count without downloading any geometries."""
-        params = self._feature_params(layer, bbox, srs, cql_filter)
+        params = self._feature_params(layer, bbox, srs, cql_filter, bbox_srs)
         params["resultType"] = "hits"
         root = _parse_xml(self.request("wfs", params).text)
         count = root.get("numberOfFeatures", root.get("numberMatched", ""))
@@ -232,6 +243,7 @@ class NebihGeoServerClient(AbstractContextManager["NebihGeoServerClient"]):
         *,
         bbox: BBox | None = None,
         srs: str = WEB_MERCATOR,
+        bbox_srs: str | None = None,
         output_format: OutputFormat = "application/json",
         max_features: int | None = None,
         cql_filter: str | None = None,
@@ -239,10 +251,11 @@ class NebihGeoServerClient(AbstractContextManager["NebihGeoServerClient"]):
         """
         Download vector features and attributes via WFS GetFeature.
 
+        bbox_srs overrides the input bounds CRS independently of the output srs.
         For GeoJSON output this returns a Python dict. For GML/XML output this
         returns raw text.
         """
-        params = self._feature_params(layer, bbox, srs, cql_filter)
+        params = self._feature_params(layer, bbox, srs, cql_filter, bbox_srs)
         params["outputFormat"] = output_format
         if max_features is not None:
             params["maxFeatures"] = int(max_features)
@@ -261,6 +274,7 @@ class NebihGeoServerClient(AbstractContextManager["NebihGeoServerClient"]):
         *,
         bbox: BBox | None = None,
         srs: str = WEB_MERCATOR,
+        bbox_srs: str | None = None,
         max_features: int | None = None,
         cql_filter: str | None = None,
     ) -> dict[str, Any]:
@@ -268,6 +282,7 @@ class NebihGeoServerClient(AbstractContextManager["NebihGeoServerClient"]):
         data = self.get_features(
             layer,
             bbox=bbox,
+            bbox_srs=bbox_srs,
             srs=srs,
             output_format="application/json",
             max_features=max_features,

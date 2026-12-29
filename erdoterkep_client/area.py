@@ -5,9 +5,14 @@ from __future__ import annotations
 import csv
 import io
 import json
-from collections.abc import Callable, Iterable
+from collections import Counter
+from collections.abc import Callable, Iterable, Iterator
+from concurrent.futures import CancelledError
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from hashlib import sha256
+from math import ceil
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
@@ -25,9 +30,20 @@ from .models import WEB_MERCATOR, BBox, LayerInfo, validate_bbox
 
 EOV = "EPSG:23700"
 WGS84 = "EPSG:4326"
-# A single in-memory download must fit before any file can be marked complete.
-MAX_FEATURES = 10000
+MAP_TILE = 1600
+MAX_FEATURES = 15  # The public WFS caps resultType=hits and features, but reports full JSON totals.
+MAX_TILE_SPAN = 10000  # metres, EOV
 Progress = Callable[[str], None]
+
+
+@contextmanager
+def _layer_errors(item: LayerInfo) -> Iterator[None]:
+    try:
+        yield
+    except CancelledError:
+        raise
+    except Exception as exc:
+        raise ValueError(f"{item.title} – {exc}") from exc
 
 
 def _now() -> str:
@@ -146,25 +162,153 @@ def _fields(schema: dict[str, str], enriched: Enriched | None = None) -> list[di
     ]
 
 
-def _write_map(client: NebihGeoServerClient, key: str, plan: Selection, folder: Path) -> dict:
-    bbox = plan.bbox
+def _split(bbox: BBox) -> tuple[BBox, BBox]:
+    left, bottom, right, top = bbox
+    if right - left >= top - bottom:
+        mid = (left + right) / 2
+        return (left, bottom, mid, top), (mid, bottom, right, top)
+    mid = (bottom + top) / 2
+    return (left, bottom, right, mid), (left, mid, right, top)
+
+
+def _needs_tiles(bbox: BBox, count: int) -> bool:
+    return count > MAX_FEATURES or (count > 1 and max(bbox[2] - bbox[0], bbox[3] - bbox[1]) > MAX_TILE_SPAN)
+
+
+def _matched(data: dict, expected: int | None = None) -> int:
+    totals = [str(data[k]) for k in ("numberMatched", "totalFeatures") if k in data]
+    if expected is not None:
+        totals.append(str(expected))
+    if not totals or not totals[0].isdecimal() or len(set(totals)) != 1:
+        raise ResponseFormatError("Hiányzó vagy eltérő WFS-darabszám. Frissítsd az előnézetet.")
+    return int(totals[0])
+
+
+def _read_tile(
+    client: NebihGeoServerClient, name: str, bbox: BBox, expected: int | None
+) -> tuple[int, list[dict] | None]:
+    limit = MAX_FEATURES if expected is None else expected + 1
+    data = client.get_vector(name, bbox=bbox, bbox_srs=EOV, max_features=limit)
+    spatial.check_web_mercator(data)
+    rows = validate_features(data)
+    count = _matched(data, expected)
+    actual = len(rows)
+    if "numberReturned" in data and str(data["numberReturned"]) != str(actual):
+        raise ResponseFormatError("A kapott rekordok száma eltér a WFS-válaszban jelzettől.")
+    if actual == count:
+        return count, rows
+    if 0 < actual < count and ("numberMatched" in data or "totalFeatures" in data):
+        return count, None
+    raise ResponseFormatError(f"A várt {count} helyett {actual} rekord érkezett. Próbáld újra.")
+
+
+def _index_tile(rows: list[dict]) -> dict[tuple[bytes, int], dict]:
+    # GeoServer assigns fresh IDs on every call. Preserve repeated equal records within each tile.
+    occurrences: Counter[bytes] = Counter()
+    indexed = {}
+    for row in rows:
+        content = json.dumps(
+            [row.get("geometry"), row.get("properties")], sort_keys=True, allow_nan=False, separators=(",", ":")
+        )
+        key = sha256(content.encode()).digest()
+        occurrences[key] += 1
+        indexed[key, occurrences[key]] = row
+    return indexed
+
+
+def _download_candidates(
+    client: NebihGeoServerClient, name: str, bbox: BBox, count: int, progress: Progress
+) -> tuple[list[dict], dict[str, int]]:
+    """Bisect the original WFS query, checking each union against its parent's hit count."""
+    tiles = received = 0
+
+    def visit(
+        bounds: BBox, expected: int | None, depth: int, stalled: int, parent: int = 0
+    ) -> dict[tuple[bytes, int], dict]:
+        nonlocal tiles, received
+        if expected == 0:
+            return {}
+        if expected is None or not _needs_tiles(bounds, expected):
+            progress(f"{tiles + 1}. rész lekérése · {count} jelölt összesen")
+            hits, rows = _read_tile(client, name, bounds, expected)
+            if rows is not None:
+                tiles += 1
+                received += len(rows)
+                return _index_tile(rows)
+        else:
+            hits = expected
+        stalled = stalled + 1 if hits == parent else 0
+        # A dense cluster may occupy just one corner of a wide rectangle.
+        span = max(bounds[2] - bounds[0], bounds[3] - bounds[1])
+        if depth >= 24 or (stalled >= 6 and span <= 100):
+            raise ResponseFormatError("A felosztás nem csökkenti eléggé a találatszámot. Jelölj ki kisebb területet.")
+        progress(f"Terület felosztása · {tiles} rész elkészült")
+        first, second = _split(bounds)
+        merged = visit(first, None, depth + 1, stalled, hits)
+        other = visit(second, None, depth + 1, stalled, hits)
+        progress(f"Részek egyesítése · {tiles} rész letöltve")
+        for key, row in other.items():
+            merged.setdefault(key, row)
+        if len(merged) != hits:
+            raise ResponseFormatError(
+                f"Az egyesítés után {hits} helyett {len(merged)} jelölt maradt. Frissítsd az előnézetet."
+            )
+        return merged
+
+    candidates = list(visit(bbox, count, 0, 0).values())
+    return candidates, {"tiles": tiles, "duplicates_removed": received - count}
+
+
+def _image_size(bbox: BBox) -> tuple[int, int]:
     left, bottom, right, top = bbox
     w, h = right - left, top - bottom
-    scale = min(1.0, 1600 / max(w, h))
-    width, height = max(1, round(w * scale)), max(1, round(h * scale))
-    pixels = client.get_raster(key, bbox, width=width, height=height, srs=EOV, image_format="image/png")
-    with require("PIL.Image", "gui").open(io.BytesIO(pixels)) as image:
-        if image.format != "PNG" or image.size != (width, height):
-            raise ValueError("A kapott térkép formátuma vagy mérete eltér a kérttől.")
-        image.verify()
+    # Keep one metre per pixel up to four tiles per axis, bounding the RGBA canvas.
+    scale = min(1.0, 4 * MAP_TILE / max(w, h))
+    return max(1, round(w * scale)), max(1, round(h * scale))
+
+
+def _write_map(
+    client: NebihGeoServerClient, item: LayerInfo, plan: Selection, folder: Path, progress: Progress
+) -> dict:
+    key = item.key
     path = folder / f"{plan.image_name(key)}.png"
-    path.write_bytes(pixels)
-    dx, dy = w / width, -h / height
+    left, bottom, right, top = plan.bbox
+    width, height = _image_size(plan.bbox)
+    dx, dy = (right - left) / width, -(top - bottom) / height
+    cols, rows = ceil(width / MAP_TILE), ceil(height / MAP_TILE)
+    tiles = cols * rows
+    pil = require("PIL.Image", "gui")
+    mosaic = pil.new("RGBA", (width, height)) if tiles > 1 else None
+    for row in range(rows):
+        y0, y1 = row * height // rows, (row + 1) * height // rows
+        for col in range(cols):
+            x0, x1 = col * width // cols, (col + 1) * width // cols
+            progress(f"{item.title} · Térképkép {row * cols + col + 1}/{tiles}")
+            bounds = (left + x0 * dx, top + y1 * dy, left + x1 * dx, top + y0 * dy)
+            pixels = client.get_raster(key, bounds, width=x1 - x0, height=y1 - y0, srs=EOV, image_format="image/png")
+            with pil.open(io.BytesIO(pixels)) as image:
+                if image.format != "PNG" or image.size != (x1 - x0, y1 - y0):
+                    raise ValueError("A kapott térkép formátuma vagy mérete eltér a kérttől.")
+                if mosaic is None:
+                    image.verify()
+                    path.write_bytes(pixels)
+                else:
+                    mosaic.paste(image.convert("RGBA"), (x0, y0))
+    if mosaic is not None:
+        progress(f"{item.title} · {tiles} képrész egyesítése")
+        mosaic.save(path)
     world = (dx, 0, 0, dy, left + dx / 2, top + dy / 2)
     path.with_suffix(".pgw").write_text("".join(f"{v:.16g}\n" for v in world), encoding="ascii")
     export.write_prj(path, EOV)
-    info = LAYER_CATALOG[key]
-    return {"layer": info.layer, "style": info.style, "width": width, "height": height, "srs": EOV, "file": path.name}
+    return {
+        "layer": item.layer,
+        "style": item.style,
+        "width": width,
+        "height": height,
+        "srs": EOV,
+        "file": path.name,
+        "tiles": tiles,
+    }
 
 
 class AreaDownload:
@@ -178,42 +322,33 @@ class AreaDownload:
         self._counts: dict[str, int] = {}
         self._schemas: dict[str, dict[str, str]] = {}
         self._extras: dict[str, dict[str, str]] = {}
+        self._parts: dict[str, dict[str, int]] = {}
         self._data: dict[str, dict] = {}
         self._times: dict[str, str] = {}
 
-    def _count(self, name: str) -> int:
+    def _count(self, name: str, progress: Progress) -> int:
         if name not in self._counts:
-            self._counts[name] = self.client.count_features(name, bbox=self.query_bbox)
+            count = self.client.count_features(name, bbox=self.bbox, bbox_srs=EOV)
+            if count == MAX_FEATURES:
+                progress("Teljes találatszám ellenőrzése")
+                sample = self.client.get_vector(name, bbox=self.bbox, bbox_srs=EOV, max_features=1)
+                count = _matched(sample)
+                if count < MAX_FEATURES:
+                    raise ResponseFormatError("Megváltozott a találatok száma. Frissítsd az előnézetet.")
+            self._counts[name] = count
         return self._counts[name]
 
     def _load(self, name: str, progress: Progress) -> dict:
         if name not in self._data:
-            count = self._count(name)
-            if count > MAX_FEATURES:
-                raise ValueError(
-                    f"{count} találat, egyben legfeljebb {MAX_FEATURES} kérhető. Jelölj ki kisebb területet."
-                )
-            progress("Objektumok lekérése")
-            data = (
-                self.client.get_vector(name, bbox=self.query_bbox, max_features=count + 1)
-                if count
-                else {"type": "FeatureCollection", "features": []}
-            )
-            candidates = validate_features(data)
-            actual = len(candidates)
-            if actual != count:
+            count = self._count(name, progress)
+            try:
+                candidates, stats = _download_candidates(self.client, name, self.bbox, count, progress)
+            except ResponseFormatError:
                 del self._counts[name]
-                raise ValueError(
-                    f"A várt {count} helyett {actual} rekord érkezett. Próbáld újra vagy jelölj ki kisebb területet."
-                )
-            for counter in ("numberMatched", "numberReturned", "totalFeatures"):
-                if counter in data and str(data[counter]) != str(count):
-                    del self._counts[name]
-                    raise ValueError(
-                        f"Eltérő WFS-darabszám ({counter} = {data[counter]}, várt = {count}). Frissítsd az előnézetet."
-                    )
+                raise
             progress("Pontos térbeli szűrés")
-            selected = spatial.select_features(data, self.bbox)
+            selected = spatial.select_features({"type": "FeatureCollection", "features": candidates}, self.bbox)
+            self._parts[name] = stats
             self._extras[name] = extra_fields(candidates, self._schemas.get(name, {}))
             self._data[name] = selected
             self._times[name] = _now()
@@ -223,7 +358,7 @@ class AreaDownload:
         self, plan: Selection, item: LayerInfo, folder: Path | None, log: list[dict], progress: Progress
     ) -> dict:
         name, key = item.layer, item.key
-        hits = self._count(name)
+        hits = self._count(name, progress)
         if name not in self._schemas:
             progress("Mezőleírás")
             self._schemas[name] = self.client.feature_schema(name)
@@ -233,6 +368,7 @@ class AreaDownload:
             "layer": name,
             "title": item.title,
             "hits": hits,
+            "split_planned": _needs_tiles(self.bbox, hits),
             "source_fields": len(schema),
             "geometry": self.client.feature_geometry(name),
             "fields": _fields(schema),
@@ -240,6 +376,7 @@ class AreaDownload:
         if folder is None:
             return report
         source = self._load(name, progress)
+        report.update(self._parts[name])
         rows = source["features"]
         places = []
         if plan.enrich and any(
@@ -286,6 +423,7 @@ class AreaDownload:
         report: dict[str, Any] = {
             "bbox_eov": self.bbox,
             "bbox_3857": self.query_bbox,
+            "query_srs": EOV,
             "created": _now(),
             "source": self.client.base_url,
             "filter": "intersects (EPSG:23700), full geometry",
@@ -297,6 +435,7 @@ class AreaDownload:
             "files": plan.files(),
             "layers": [],
             "images": [],
+            "split_images": bool(plan.images) and max(_image_size(plan.bbox)) > MAP_TILE,
         }
         log: list[dict] = []
         with TemporaryDirectory(prefix="erdoterkep-") as temp:
@@ -307,18 +446,13 @@ class AreaDownload:
                     progress(f"{title} · {message}")
 
                 notify("Találatok száma")
-                try:
+                with _layer_errors(item):
                     report["layers"].append(self._vector(plan, item, folder if prepare else None, log, notify))
-                except Exception as exc:
-                    raise ValueError(f"{item.title} – {exc}") from exc
             if not prepare:
                 return report
             for item in plan.images:
-                progress(f"{item.title} · Térképkép")
-                try:
-                    report["images"].append(_write_map(self.client, item.key, plan, folder))
-                except Exception as exc:
-                    raise ValueError(f"{item.title} – {exc}") from exc
+                with _layer_errors(item):
+                    report["images"].append(_write_map(self.client, item, plan, folder, progress))
             progress("ZIP-csomag összeállítása")
             if plan.enrich and plan.vectors:
                 _csv(
