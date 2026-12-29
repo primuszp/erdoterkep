@@ -211,6 +211,7 @@ function mapView(catalog, changed) {
     select(b);
   };
   return {
+    select,
     toggle,
     visible: (k) => overlays.has(k),
     pending: () => pending,
@@ -361,6 +362,11 @@ function start(catalog) {
     show(
       "Ellenőrzött csomag",
       () => {
+        const reused = [...report.layers, ...report.images].reduce((n, l) => n + l.reused_tiles, 0);
+        if (reused)
+          contents.append(
+            element("p", number(reused) + " korábban letöltött részt használtunk fel.", "muted"),
+          );
         for (const l of report.layers) {
           contents.append(element("h3", l.title + " · " + number(l.count) + " objektum"));
           contents.append(
@@ -442,6 +448,9 @@ function start(catalog) {
       setTimeout(() => URL.revokeObjectURL(link.href), 60000);
       dialog.close();
       statusText("A ZIP-et átadtuk a böngészőnek.");
+      request(job + "/complete", "POST")
+        .then(loadPending)
+        .catch(() => {});
     } catch (error) {
       if (!active()) return;
       dialog.close();
@@ -498,6 +507,48 @@ function start(catalog) {
     };
   }
 
+  let pending = [];
+  async function loadPending() {
+    try {
+      pending = await request("pending");
+      $("pending").replaceChildren(
+        ...pending.map(({ plan, updated }, i) => {
+          const date = new Date(updated * 1000).toLocaleString("hu-HU", {
+            dateStyle: "short",
+            timeStyle: "short",
+          });
+          const [left, bottom, right, top] = plan.bbox;
+          const size = number(((right - left) * (top - bottom)) / 10000);
+          const title = layers.find((l) => l.key === plan.layers[0]).title;
+          return new Option(
+            date +
+              " · " +
+              size +
+              " ha · " +
+              title +
+              (plan.layers.length > 1 ? " + " + (plan.layers.length - 1) : ""),
+            i,
+          );
+        }),
+      );
+      $("resumeBox").hidden = !pending.length;
+    } catch (error) {
+      statusText(error.message, "error");
+    }
+  }
+  $("resume").onclick = () => {
+    const { plan } = pending[$("pending").value];
+    chosen.clear();
+    plan.layers.forEach((key) => chosen.add(key));
+    $("vector").value = plan.vector;
+    $("table").value = plan.table;
+    preferredCrs = plan.srs;
+    $("enrich").checked = plan.enrich;
+    $("raster").checked = plan.raster;
+    map.select(plan.bbox);
+    run(true);
+  };
+
   function stop() {
     ++version;
     clearTimeout(timer);
@@ -531,6 +582,7 @@ function start(catalog) {
     stop();
     const current = version;
     const plan = options();
+    mode = prepare ? "prepare" : "preview";
     $("prepare").disabled = $("refresh").disabled = true;
     $("cancel").hidden = false;
     statusText("Kapcsolódás…", "busy");
@@ -570,6 +622,7 @@ function start(catalog) {
                   ? "A pontos metszést az előkészítéskor ellenőrizzük."
                   : "A képekhez EOV-illesztés készül.",
           );
+          if (refresh) loadPending();
           if (prepare) summary();
           return;
         }
@@ -580,8 +633,8 @@ function start(catalog) {
       if (current !== version) return;
       $("cancel").hidden = true;
       $("refresh").disabled = $("prepare").disabled = false;
-      $("prepare").textContent = "Újrapróbálás";
-      mode = prepare ? "prepare" : "preview";
+      $("prepare").textContent = prepare ? "Letöltés folytatása" : "Újrapróbálás";
+      if (prepare) loadPending();
       statusText(error.message, "error");
     }
   }
@@ -593,8 +646,13 @@ function start(catalog) {
   $("cancel").onclick = () => {
     stop();
     $("refresh").disabled = $("prepare").disabled = false;
-    $("prepare").textContent = "Újrapróbálás";
-    statusText("Megszakítva. A folyamatban lévő kérés még befejeződhet.");
+    $("prepare").textContent = mode === "prepare" ? "Letöltés folytatása" : "Újrapróbálás";
+    if (mode === "prepare") loadPending();
+    statusText(
+      mode === "prepare"
+        ? "Szünetel. A már letöltött részek megmaradnak."
+        : "Az előnézet lekérése megszakadt.",
+    );
   };
   for (const id of ["vector", "table", "enrich", "raster"]) $(id).onchange = changed;
   $("srs").onchange = () => {
@@ -602,6 +660,7 @@ function start(catalog) {
     changed();
   };
   changed();
+  loadPending();
 }
 request("catalog")
   .then(start)

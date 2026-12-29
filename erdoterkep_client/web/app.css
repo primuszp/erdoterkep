@@ -608,3 +608,18 @@ td:first-child {
 #contents table {
   overflow-wrap: normal;
 }
+
+#resumeBox {
+  padding: 10px 12px 5px;
+  margin: 12px 0;
+  background: #edf6ed;
+  border-radius: 9px;
+}
+#resumeBox label {
+  font-size: 13px;
+  font-weight: 600;
+}
+#pending {
+  margin: 6px 0 2px;
+  font-size: 13px;
+}

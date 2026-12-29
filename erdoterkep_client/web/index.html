@@ -81,6 +81,11 @@
       <aside>
         <div class="scroll">
           <h1>Adatok letöltése</h1>
+          <div id="resumeBox" hidden>
+            <label for="pending">Félbehagyott letöltések</label>
+            <select id="pending"></select>
+            <button type="button" class="link" id="resume">Kijelölés visszaállítása és folytatás</button>
+          </div>
           <section>
             <div class="between">
               <h2><span>1</span>Kijelölt terület</h2>
@@ -168,7 +173,14 @@
         <div class="out">
           <div class="between">
             <strong id="total">Nincs kijelölés</strong
-            ><button class="link" id="refresh" disabled>Frissítés</button>
+            ><button
+              class="link"
+              id="refresh"
+              title="Mentett részek törlése és friss adatok lekérése a kijelölt területhez"
+              disabled
+            >
+              Frissítés
+            </button>
           </div>
           <button class="link" id="formats" title="Fájlok és vetület beállítása">Formátumok</button>
           <div id="status" role="status" aria-live="polite">A térkép betöltése…</div>

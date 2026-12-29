@@ -63,3 +63,57 @@ def test_cancel_invalidates_download(browser, monkeypatch):
         time.sleep(0.01)
     assert state["state"] == "ready"
     assert browser.get(f"/api/jobs/{second}/download").data == b"a zip"
+
+
+def test_retry_restart_and_acknowledge(tmp_path, monkeypatch):
+    import io
+
+    import requests
+    from PIL import Image
+
+    calls = []
+
+    def download(self, key, bbox, *, width, height, srs, image_format):
+        calls.append(bbox)
+        if len(calls) in {2, 3}:
+            raise requests.Timeout("offline")
+        out = io.BytesIO()
+        Image.new("RGB", (width, height)).save(out, "PNG")
+        return out.getvalue()
+
+    monkeypatch.setattr(gui.NebihGeoServerClient, "get_raster", download)
+    monkeypatch.setattr(gui, "RETRY_DELAYS", (0,), raising=False)
+    payload = {"bbox": [749000, 318000, 750900, 318500], "layers": ["erdoreszletek"], "raster": True, "prepare": True}
+
+    def submit(browser, payload):
+        path = "/api/jobs/" + browser.post("/api/jobs", json=payload).get_json()["id"]
+        for _ in range(250):
+            result = browser.get(path).get_json()
+            if result["state"] != "running":
+                return path, result
+            time.sleep(0.01)
+        pytest.fail("worker did not finish")
+
+    for run in range(2):
+        app = gui.create_app("token", cache_dir=tmp_path)
+        try:
+            with app.test_client() as browser:
+                browser.environ_base["HTTP_X_ERDOTERKEP"] = "token"
+                plans = browser.get("/api/pending").get_json()
+                if not run:
+                    assert plans == []
+                    path, state = submit(browser, payload)
+                    assert state["state"] == "error" and calls[1] == calls[2]
+                    assert browser.post(path + "/complete").status_code == 409
+                else:
+                    assert plans[0]["plan"]["bbox"] == payload["bbox"]
+                    path, state = submit(browser, {**plans[0]["plan"], "prepare": True})
+                    assert state["state"] == "ready" and state["report"]["images"][0]["reused_tiles"] == 1
+                    assert len(calls) == 4 and calls[-1] == calls[1]
+                    assert browser.get(path + "/download").data.startswith(b"PK")
+                    assert browser.get("/api/pending").get_json()
+                    assert browser.post(path + "/complete").status_code == 204
+                    assert not browser.get("/api/pending").get_json()
+                    assert not list(tmp_path.rglob("*.part"))
+        finally:
+            app.extensions["jobs"].close()

@@ -426,3 +426,104 @@ def test_cancel_before_second_tile_leaves_no_download(monkeypatch):
         job.run(selection(), prepare=True, progress=stop_after_one)
     assert len(c.vectors) == 1
     assert job.archive is None
+
+
+def test_resume_vector_after_restart_and_cap(monkeypatch, tmp_path):
+    c = Tiles()
+    c.capped = True
+    fetch = c.get_vector
+    requests = []
+
+    def interrupted(*a, **kw):
+        requests.append(kw["bbox"])
+        if len(requests) == 3:
+            raise TimeoutError("offline")
+        return fetch(*a, **kw)
+
+    monkeypatch.setattr(c, "get_vector", interrupted)
+    plan = selection(enrich=False)
+    first = AreaDownload(c, tuple(BBOX), cache_dir=tmp_path)
+    with pytest.raises(ValueError, match="offline"):
+        first.run(plan, prepare=True)
+    assert first.archive is None
+    # The capped parent request (split decision) and first child are both on disk.
+    again = AreaDownload(c, tuple(map(float, BBOX)), cache_dir=tmp_path)
+    result = again.run(selection(enrich=False, table="xlsx"), prepare=True)
+    assert len(requests) == 4 and requests[2] == requests[3]
+    assert result["layers"][0]["reused_tiles"] == 1
+    assert result["layers"][0]["oldest_cached_at"] <= result["layers"][0]["fetched_at"]
+    assert result["layers"][0]["count"] == 4
+    with ZipFile(io.BytesIO(again.archive)) as z:
+        assert len(json.loads(z.read("erdoreszletek_eredeti.json"))) == 4
+        assert "erdoreszletek.xlsx" in z.namelist()
+
+
+def test_cancel_resume_and_refresh(monkeypatch, tmp_path):
+    from concurrent.futures import CancelledError
+
+    from erdoterkep_client import area
+
+    monkeypatch.setattr(area, "MAX_FEATURES", 3)
+    c = Tiles()
+    job = AreaDownload(c, tuple(BBOX), cache_dir=tmp_path)
+
+    def cancel(msg):
+        if c.vectors:
+            raise CancelledError
+
+    with pytest.raises(CancelledError):
+        job.run(selection(), prepare=True, progress=cancel)
+    assert len(c.vectors) == 1
+    result = job.run(selection(), prepare=True)
+    assert len(c.vectors) == 2 and len(set(c.vectors)) == 2
+    assert result["layers"][0]["reused_tiles"] == 1
+    job.clear()
+    fresh = AreaDownload(c, tuple(BBOX), cache_dir=tmp_path)
+    assert fresh.run(selection(), prepare=True)["layers"][0]["reused_tiles"] == 0
+    assert len(c.vectors) == 4
+
+
+def test_resume_only_missing_or_corrupt_map_parts(monkeypatch, tmp_path):
+    c = Server()
+    calls = []
+
+    def raster(key, bbox, *, width, height, srs, image_format):
+        calls.append(bbox)
+        if len(calls) == 3:
+            raise TimeoutError("offline")
+        buf = io.BytesIO()
+        Image.new("RGB", (width, height), (1, 2, 3)).save(buf, "PNG")
+        return buf.getvalue()
+
+    monkeypatch.setattr(c, "get_raster", raster)
+    bbox = [700000, 300000, 701601, 301602]
+    plan = selection(bbox=bbox, layers=["erdoreszletek"], vector="", table="", raster=True)
+    first = AreaDownload(c, tuple(bbox), cache_dir=tmp_path)
+    with pytest.raises(ValueError, match="offline"):
+        first.run(plan, prepare=True)
+    assert first.archive is None
+    second = AreaDownload(c, tuple(bbox), cache_dir=tmp_path)
+    assert second.run(plan, prepare=True)["images"][0]["reused_tiles"] == 2
+    assert len(calls) == 5 and calls[2] == calls[3]
+    next(tmp_path.rglob("*.part")).write_bytes(b"damaged")
+    third = AreaDownload(c, tuple(bbox), cache_dir=tmp_path)
+    assert third.run(plan, prepare=True)["images"][0]["reused_tiles"] == 3
+    assert len(calls) == 6
+
+
+def test_saved_vector_parts_are_scoped_by_area_source_and_count(monkeypatch, tmp_path):
+    c = Server()
+    plan = selection()
+
+    def prepare(current):
+        return AreaDownload(c, current.bbox, cache_dir=tmp_path).run(current, prepare=True)["layers"][0]
+
+    assert prepare(plan)["reused_tiles"] == 0
+    assert prepare(plan)["reused_tiles"] == 1
+    assert prepare(selection(bbox=[749957, 318870, 750289, 319441]))["reused_tiles"] == 0
+    c.base_url = "https://another.example.test"
+    assert prepare(plan)["reused_tiles"] == 0
+    monkeypatch.setattr(c, "count_features", lambda *a, **kw: 2)
+    with pytest.raises(ValueError, match="rekord"):
+        prepare(plan)
+    assert len(c.vectors) == 4

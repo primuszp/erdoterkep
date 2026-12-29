@@ -9,14 +9,36 @@ import secrets
 import webbrowser
 from concurrent.futures import CancelledError, ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
+from pathlib import Path
 from threading import Event, Lock
 from typing import Any
+
+import requests
 
 from ._optional import require
 from .area import AreaDownload, Selection
 from .catalog import LAYER_CATALOG
 from .client import NebihGeoServerClient
 from .projection import ERDOTERKEP_EOV_PROJ4
+from .resume import Checkpoint
+
+RETRY_DELAYS = (2, 5, 10)
+
+
+def _transient(error: Exception) -> bool:
+    cause = error.__cause__ if isinstance(error, ValueError) else error
+    if isinstance(cause, requests.HTTPError):
+        return cause.response is not None and cause.response.status_code in {408, 500, 502, 503, 504}
+    return isinstance(
+        cause,
+        (
+            requests.Timeout,
+            requests.ConnectionError,
+            requests.exceptions.ChunkedEncodingError,
+            TimeoutError,
+            ConnectionError,
+        ),
+    )
 
 
 @dataclass
@@ -35,7 +57,8 @@ class _Job:
 class _Jobs:
     """One local user and one worker. A stale request can only update its own job."""
 
-    def __init__(self) -> None:
+    def __init__(self, cache_dir: Path) -> None:
+        self.cache_dir = cache_dir
         self.worker = ThreadPoolExecutor(max_workers=1)
         self.client = NebihGeoServerClient(timeout=25)
         self.current: _Job | None = None
@@ -53,9 +76,23 @@ class _Jobs:
     def _run(self, job: _Job, plan: Selection, prepare: bool, refresh: bool) -> None:
         try:
             job.progress("Kijelölés ellenőrzése")
-            if refresh or self.area is None or self.area.bbox != plan.bbox:
-                self.area = AreaDownload(self.client, plan.bbox)
-            report = self.area.run(plan, prepare=prepare, progress=job.progress)
+            if self.area is None or self.area.bbox != plan.bbox:
+                self.area = AreaDownload(self.client, plan.bbox, cache_dir=self.cache_dir)
+            if refresh:
+                self.area.clear()
+            for attempt in range(len(RETRY_DELAYS) + 1):
+                try:
+                    report = self.area.run(plan, prepare=prepare, progress=job.progress)
+                    break
+                except Exception as exc:
+                    if attempt == len(RETRY_DELAYS) or not _transient(exc):
+                        raise
+                    delay = RETRY_DELAYS[attempt]
+                    job.progress(
+                        f"Hálózati hiba · folytatás {delay} másodperc múlva ({attempt + 1}/{len(RETRY_DELAYS)})"
+                    )
+                    if job.cancelled.wait(delay):
+                        return
             job.progress("Befejezés")
             job.archive, self.area.archive = self.area.archive, None
             job.status = {"state": "ready", "report": report}
@@ -71,12 +108,12 @@ class _Jobs:
         self.client.close()
 
 
-def create_app(token: str) -> Any:
+def create_app(token: str, *, cache_dir: Path | None = None) -> Any:
     """Serve the bundled frontend and guard every data request with a per-launch key."""
     flask = require("flask", "gui")
     app = flask.Flask(__name__, static_folder="web", static_url_path="/static")
     app.config.update(TRUSTED_HOSTS=["127.0.0.1", "localhost"], MAX_CONTENT_LENGTH=16384)
-    jobs = app.extensions["jobs"] = _Jobs()
+    jobs = app.extensions["jobs"] = _Jobs(cache_dir or Path.home() / ".cache" / "erdoterkep" / "resume")
 
     @app.before_request
     def authorize() -> None:
@@ -112,6 +149,17 @@ def create_app(token: str) -> Any:
             "wms": jobs.client.wms_url,
         }
 
+    @app.get("/api/pending")
+    def pending() -> list[dict]:
+        saved = []
+        for entry in Checkpoint.pending(jobs.cache_dir, jobs.client.base_url):
+            try:
+                entry["plan"] = Selection.parse(entry["plan"]).settings()
+            except ValueError:
+                continue
+            saved.append(entry)
+        return saved
+
     @app.post("/api/jobs")
     def start() -> Any:
         payload = flask.request.get_json(silent=True)
@@ -139,6 +187,16 @@ def create_app(token: str) -> Any:
             job.archive = None
             return "", 204
         return job.status
+
+    @app.post("/api/jobs/<job_id>/complete")
+    def complete(job_id: str) -> Any:
+        # Keep the checkpoint until the browser has actually received the entire ZIP.
+        with jobs.lock:
+            if current(job_id).archive is None or jobs.area is None:
+                flask.abort(409)
+            else:
+                jobs.area.clear()
+        return "", 204
 
     @app.get("/api/jobs/<job_id>/download")
     def download(job_id: str) -> Any:

@@ -116,9 +116,26 @@ pixels to bound memory use. Labels are rendered separately on each tile.
 The summary and `metadata.json` record the part and overlap counts.
 
 If subdivision cannot establish completeness or a geometry is invalid, no
-partial ZIP is offered. Cancellation takes effect between requests. Retrying
-reuses complete WFS layers for the same rectangle. **Frissítés** refetches
-the data. Final layers and the archive still need to fit in memory.
+partial ZIP is offered. Final layers and the archive still need to fit in memory.
+
+### Resuming interrupted downloads
+
+The GUI retries temporary network failures after 2, 5 and 10 seconds.
+**Megszakítás** pauses between requests. Use **Letöltés folytatása** to retry
+the interrupted job. After reopening the page or restarting the app, select
+the saved area under **Félbehagyott letöltések** and click **Kijelölés
+visszaállítása és folytatás**. The latest export settings are saved per
+rectangle. Only missing or damaged parts need to be downloaded again.
+The interrupted part starts over. The app can recheck counts and field
+definitions and rebuilds the final ZIP locally.
+
+Temporary source records, PNG tiles and selection settings stay on this
+computer under `~/.cache/erdoterkep/resume/` until the browser acknowledges
+receipt of the ZIP or you click **Frissítés** for that rectangle. Refresh
+discards saved parts and requests current data. Use it when you need a fresh
+snapshot, since a resumed job may combine records retrieved at different times.
+A changed layer count prevents reuse of its old tiles. The metadata records
+`reused_tiles` and the earliest reused file timestamp in `oldest_cached_at`.
 
 ## Quick Python example
 

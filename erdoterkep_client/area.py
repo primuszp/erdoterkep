@@ -27,6 +27,7 @@ from .exceptions import ResponseFormatError
 from .geojson_utils import validate_features
 from .gis_export import write_layer
 from .models import WEB_MERCATOR, BBox, LayerInfo, validate_bbox
+from .resume import Checkpoint, Parts
 
 EOV = "EPSG:23700"
 WGS84 = "EPSG:4326"
@@ -98,6 +99,17 @@ class Selection:
             if not ((item.vector and (vector or table)) or (item.raster and raster)):
                 raise ValueError(f"{item.title} – válassz a réteghez használható kimenetet.")
         return cls(bbox, layers, vector, table, WGS84 if vector == "geojson" else srs, raster, augment)
+
+    def settings(self) -> dict:
+        return {
+            "bbox": list(self.bbox),
+            "layers": [i.key for i in self.layers],
+            "vector": self.vector,
+            "table": self.table,
+            "srs": self.srs,
+            "raster": self.raster,
+            "enrich": self.enrich,
+        }
 
     @property
     def vectors(self) -> list[LayerInfo]:
@@ -217,20 +229,29 @@ def _index_tile(rows: list[dict]) -> dict[tuple[bytes, int], dict]:
 
 
 def _download_candidates(
-    client: NebihGeoServerClient, name: str, bbox: BBox, count: int, progress: Progress
+    client: NebihGeoServerClient, name: str, bbox: BBox, count: int, progress: Progress, parts: Parts
 ) -> tuple[list[dict], dict[str, int]]:
     """Bisect the original WFS query, checking each union against its parent's hit count."""
-    tiles = received = 0
+    tiles = received = reused = 0
 
     def visit(
         bounds: BBox, expected: int | None, depth: int, stalled: int, parent: int = 0
     ) -> dict[tuple[bytes, int], dict]:
-        nonlocal tiles, received
+        nonlocal tiles, received, reused
         if expected == 0:
             return {}
         if expected is None or not _needs_tiles(bounds, expected):
-            progress(f"{tiles + 1}. rész lekérése · {count} jelölt összesen")
-            hits, rows = _read_tile(client, name, bounds, expected)
+            saved = parts.read(bounds)
+            if saved is None:
+                progress(f"{tiles + 1}. rész lekérése · {reused} mentett rész felhasználva")
+                hits, rows = _read_tile(client, name, bounds, expected)
+                # Record split decisions too, so no capped parent has to be requested again.
+                parts.save(bounds, json.dumps([hits, rows], allow_nan=False).encode())
+            else:
+                hits, rows = json.loads(saved)
+                if rows is not None:
+                    reused += 1
+                    progress(f"Folytatás · {reused} mentett rész betöltve")
             if rows is not None:
                 tiles += 1
                 received += len(rows)
@@ -250,13 +271,14 @@ def _download_candidates(
         for key, row in other.items():
             merged.setdefault(key, row)
         if len(merged) != hits:
+            parts.clear()
             raise ResponseFormatError(
                 f"Az egyesítés után {hits} helyett {len(merged)} jelölt maradt. Frissítsd az előnézetet."
             )
         return merged
 
     candidates = list(visit(bbox, count, 0, 0).values())
-    return candidates, {"tiles": tiles, "duplicates_removed": received - count}
+    return candidates, {"tiles": tiles, "duplicates_removed": received - count, "reused_tiles": reused}
 
 
 def _image_size(bbox: BBox) -> tuple[int, int]:
@@ -268,12 +290,18 @@ def _image_size(bbox: BBox) -> tuple[int, int]:
 
 
 def _write_map(
-    client: NebihGeoServerClient, item: LayerInfo, plan: Selection, folder: Path, progress: Progress
+    client: NebihGeoServerClient,
+    item: LayerInfo,
+    plan: Selection,
+    folder: Path,
+    progress: Progress,
+    checkpoint: Checkpoint,
 ) -> dict:
     key = item.key
     path = folder / f"{plan.image_name(key)}.png"
     left, bottom, right, top = plan.bbox
     width, height = _image_size(plan.bbox)
+    parts = checkpoint.layer("wms", item.layer, item.style, width, height, MAP_TILE)
     dx, dy = (right - left) / width, -(top - bottom) / height
     cols, rows = ceil(width / MAP_TILE), ceil(height / MAP_TILE)
     tiles = cols * rows
@@ -283,9 +311,14 @@ def _write_map(
         y0, y1 = row * height // rows, (row + 1) * height // rows
         for col in range(cols):
             x0, x1 = col * width // cols, (col + 1) * width // cols
-            progress(f"{item.title} · Térképkép {row * cols + col + 1}/{tiles}")
             bounds = (left + x0 * dx, top + y1 * dy, left + x1 * dx, top + y0 * dy)
-            pixels = client.get_raster(key, bounds, width=x1 - x0, height=y1 - y0, srs=EOV, image_format="image/png")
+            pixels = parts.read(bounds)
+            cached = pixels is not None
+            progress(f"{item.title} · Térképkép {row * cols + col + 1}/{tiles} · {parts.reused} mentett rész")
+            if pixels is None:
+                pixels = client.get_raster(
+                    key, bounds, width=x1 - x0, height=y1 - y0, srs=EOV, image_format="image/png"
+                )
             with pil.open(io.BytesIO(pixels)) as image:
                 if image.format != "PNG" or image.size != (x1 - x0, y1 - y0):
                     raise ValueError("A kapott térkép formátuma vagy mérete eltér a kérttől.")
@@ -294,6 +327,8 @@ def _write_map(
                     path.write_bytes(pixels)
                 else:
                     mosaic.paste(image.convert("RGBA"), (x0, y0))
+            if not cached:
+                parts.save(bounds, pixels)
     if mosaic is not None:
         progress(f"{item.title} · {tiles} képrész egyesítése")
         mosaic.save(path)
@@ -308,13 +343,20 @@ def _write_map(
         "srs": EOV,
         "file": path.name,
         "tiles": tiles,
+        "reused_tiles": parts.reused,
+        "oldest_cached_at": parts.oldest_cached_at,
     }
 
 
 class AreaDownload:
     """Reuse successful WFS requests for one rectangle. Only one caller runs at a time."""
 
-    def __init__(self, client: NebihGeoServerClient, bbox: BBox):
+    def __init__(self, client: NebihGeoServerClient, bbox: BBox, *, cache_dir: Path | None = None):
+        self._temp = None
+        if cache_dir is None:
+            self._temp = TemporaryDirectory(prefix="erdoterkep-parts-")
+            cache_dir = Path(self._temp.name)
+        self.checkpoint = Checkpoint(cache_dir, client.base_url, bbox)
         self.client = client
         self.bbox = bbox
         self.query_bbox = projection.eov_query_bounds(bbox)
@@ -322,9 +364,19 @@ class AreaDownload:
         self._counts: dict[str, int] = {}
         self._schemas: dict[str, dict[str, str]] = {}
         self._extras: dict[str, dict[str, str]] = {}
-        self._parts: dict[str, dict[str, int]] = {}
+        self._parts: dict[str, dict[str, Any]] = {}
         self._data: dict[str, dict] = {}
         self._times: dict[str, str] = {}
+
+    def clear(self) -> None:
+        self.checkpoint.clear()
+        self._counts.clear()
+        self._schemas.clear()
+        self._data.clear()
+        self._parts.clear()
+        self._times.clear()
+        self._extras.clear()
+        self.archive = None
 
     def _count(self, name: str, progress: Progress) -> int:
         if name not in self._counts:
@@ -341,14 +393,19 @@ class AreaDownload:
     def _load(self, name: str, progress: Progress) -> dict:
         if name not in self._data:
             count = self._count(name, progress)
+            parts = self.checkpoint.layer("wfs", name, count, MAX_FEATURES)
             try:
-                candidates, stats = _download_candidates(self.client, name, self.bbox, count, progress)
+                candidates, stats = _download_candidates(self.client, name, self.bbox, count, progress, parts)
             except ResponseFormatError:
                 del self._counts[name]
                 raise
             progress("Pontos térbeli szűrés")
-            selected = spatial.select_features({"type": "FeatureCollection", "features": candidates}, self.bbox)
-            self._parts[name] = stats
+            try:
+                selected = spatial.select_features({"type": "FeatureCollection", "features": candidates}, self.bbox)
+            except ResponseFormatError:
+                parts.clear()
+                raise
+            self._parts[name] = {**stats, "oldest_cached_at": parts.oldest_cached_at}
             self._extras[name] = extra_fields(candidates, self._schemas.get(name, {}))
             self._data[name] = selected
             self._times[name] = _now()
@@ -420,6 +477,8 @@ class AreaDownload:
         if plan.bbox != self.bbox:
             raise ValueError("A kijelölés megváltozott.")
         self.archive = None
+        if prepare:
+            self.checkpoint.remember(plan.settings())
         report: dict[str, Any] = {
             "bbox_eov": self.bbox,
             "bbox_3857": self.query_bbox,
@@ -452,7 +511,7 @@ class AreaDownload:
                 return report
             for item in plan.images:
                 with _layer_errors(item):
-                    report["images"].append(_write_map(self.client, item, plan, folder, progress))
+                    report["images"].append(_write_map(self.client, item, plan, folder, progress, self.checkpoint))
             progress("ZIP-csomag összeállítása")
             if plan.enrich and plan.vectors:
                 _csv(
