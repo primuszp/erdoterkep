@@ -19,6 +19,7 @@ from ._optional import require
 from .area import AreaDownload, Selection
 from .catalog import LAYER_CATALOG
 from .client import NebihGeoServerClient
+from .progress import DownloadProgress
 from .projection import ERDOTERKEP_EOV_PROJ4
 from .resume import Checkpoint
 
@@ -47,6 +48,7 @@ class _Job:
     cancelled: Event = field(default_factory=Event)
     status: dict = field(default_factory=lambda: {"state": "running", "message": "Várakozás"})
     archive: bytes | None = None
+    tracking: DownloadProgress | None = None
 
     def progress(self, message: str) -> None:
         if self.cancelled.is_set():
@@ -70,6 +72,8 @@ class _Jobs:
             if self.current:
                 self.current.cancelled.set()
             job = self.current = _Job()
+            if prepare:
+                job.tracking = DownloadProgress(plan.bbox, len(plan.vectors) + len(plan.images))
             self.worker.submit(self._run, job, plan, prepare, refresh)
             return job.id
 
@@ -82,9 +86,11 @@ class _Jobs:
                 self.area.clear()
             for attempt in range(len(RETRY_DELAYS) + 1):
                 try:
-                    report = self.area.run(plan, prepare=prepare, progress=job.progress)
+                    report = self.area.run(plan, prepare=prepare, progress=job.progress, tracking=job.tracking)
                     break
                 except Exception as exc:
+                    if job.tracking:
+                        job.tracking.pause()
                     if attempt == len(RETRY_DELAYS) or not _transient(exc):
                         raise
                     delay = RETRY_DELAYS[attempt]
@@ -186,7 +192,14 @@ def create_app(token: str, *, cache_dir: Path | None = None) -> Any:
             job.cancelled.set()
             job.archive = None
             return "", 204
-        return job.status
+        status = job.status
+        if not job.tracking:
+            return status
+        query = flask.request.args
+        progress = job.tracking.snapshot(
+            query.get("source", 0, type=int), query.get("after", 0, type=int), ready=status["state"] == "ready"
+        )
+        return {**status, "progress": progress}
 
     @app.post("/api/jobs/<job_id>/complete")
     def complete(job_id: str) -> Any:

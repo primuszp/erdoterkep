@@ -32,6 +32,71 @@ async function request(path, method = "GET", data) {
   return path.endsWith("/download") ? response.blob() : response.json();
 }
 
+function remainingTime(seconds) {
+  if (seconds === null) return "Hátralévő idő becslése…";
+  if (seconds === 0) return "Elkészült";
+  const minutes = Math.floor(seconds / 60);
+  const duration =
+    minutes >= 60
+      ? Math.floor(minutes / 60) + " óra " + (minutes % 60) + " perc"
+      : (minutes ? minutes + " perc " : "") + (seconds % 60) + " mp";
+  return "Kb. " + duration + " van hátra";
+}
+
+function downloadView(map) {
+  function overlay(fill, color, width, lineDash) {
+    const source = new ol.source.Vector({ wrapX: false });
+    const style = new ol.style.Style({
+      fill: new ol.style.Fill({ color: fill }),
+      stroke: new ol.style.Stroke({ color, width, lineDash }),
+    });
+    map.addLayer(new ol.layer.Vector({ source, style, zIndex: 10 }));
+    return source;
+  }
+  const completed = overlay("#00a66a66", "#006744", 1.5);
+  const active = new ol.Feature();
+  overlay("#2685ff55", "#064bb5", 3, [8, 4]).addFeature(active);
+  let source = 0,
+    drawn = 0;
+  function highlight(bounds) {
+    const geometry = active.getGeometry();
+    $("working").hidden = !bounds;
+    if (bounds && geometry && ol.extent.equals(bounds, geometry.getExtent())) return;
+    if (bounds || geometry) active.setGeometry(bounds ? ol.geom.Polygon.fromExtent(bounds) : undefined);
+  }
+  function reset() {
+    source = drawn = 0;
+    completed.clear(true);
+    highlight(null);
+    $("transfer").hidden = $("tileLegend").hidden = true;
+    $("guide").hidden = false;
+  }
+  function update(p) {
+    if (p.source !== source || p.after !== drawn) completed.clear(true);
+    source = p.source;
+    drawn = p.after + p.completed.length;
+    if (p.completed.length)
+      completed.addFeatures(p.completed.map((b) => new ol.Feature(ol.geom.Polygon.fromExtent(b))));
+    highlight(p.active);
+    $("guide").hidden = !!source;
+    $("tileLegend").hidden = !source;
+    $("tileLayer").textContent = source + "/" + p.total + " · " + p.title;
+    $("finished").textContent = number(drawn) + " kész rész";
+    $("transfer").hidden = false;
+    $("percent").textContent = "Összesen " + p.percent + "%";
+    $("bar").value = p.percent;
+    $("eta").textContent =
+      p.percent === 99 && !p.active && p.eta_seconds === null
+        ? "Véglegesítés…"
+        : remainingTime(p.eta_seconds);
+  }
+  function pause() {
+    highlight(null);
+    $("eta").textContent = "Szünetel";
+  }
+  return { reset, update, pause, cursor: () => "?source=" + source + "&after=" + drawn };
+}
+
 function mapView(catalog, changed) {
   proj4.defs("EPSG:23700", catalog.projection);
   ol.proj.proj4.register(proj4);
@@ -167,7 +232,7 @@ function mapView(catalog, changed) {
     changed();
   });
   function fit(b) {
-    view.fit(b, { padding: [80, 30, 125, 30], maxZoom: 22 });
+    view.fit(b, { padding: [80, 30, 155, 30], maxZoom: 22 });
   }
   function select(b) {
     extent.setExtent(b);
@@ -211,6 +276,8 @@ function mapView(catalog, changed) {
     select(b);
   };
   return {
+    download: downloadView(map),
+    pan: () => mode(false),
     select,
     toggle,
     visible: (k) => overlays.has(k),
@@ -558,6 +625,7 @@ function start(catalog) {
   }
   function changed() {
     stop();
+    map.download.reset();
     report = null;
     mode = "preview";
     $("prepare").disabled = $("fields").disabled = $("refresh").disabled = true;
@@ -580,6 +648,11 @@ function start(catalog) {
   }
   async function run(prepare, refresh = false) {
     stop();
+    if (prepare) {
+      map.pan();
+      map.download.reset();
+      $("prepare").textContent = "Előkészítés…";
+    }
     const current = version;
     const plan = options();
     mode = prepare ? "prepare" : "preview";
@@ -595,8 +668,9 @@ function start(catalog) {
       }
       job = path;
       while (current === version) {
-        const state = await request(path);
+        const state = await request(path + (prepare ? map.download.cursor() : ""));
         if (current !== version) return;
+        if (state.progress) map.download.update(state.progress);
         if (state.state === "error") throw Error(state.message);
         if (state.state === "ready") {
           report = state.report;
@@ -631,11 +705,17 @@ function start(catalog) {
       }
     } catch (error) {
       if (current !== version) return;
-      $("cancel").hidden = true;
-      $("refresh").disabled = $("prepare").disabled = false;
-      $("prepare").textContent = prepare ? "Letöltés folytatása" : "Újrapróbálás";
-      if (prepare) loadPending();
+      allowRetry();
       statusText(error.message, "error");
+    }
+  }
+  function allowRetry() {
+    $("cancel").hidden = true;
+    $("refresh").disabled = $("prepare").disabled = false;
+    $("prepare").textContent = mode === "prepare" ? "Letöltés folytatása" : "Újrapróbálás";
+    if (mode === "prepare") {
+      map.download.pause();
+      loadPending();
     }
   }
   $("refresh").onclick = () => {
@@ -645,9 +725,7 @@ function start(catalog) {
   $("prepare").onclick = () => (mode === "save" ? summary() : run(mode === "prepare"));
   $("cancel").onclick = () => {
     stop();
-    $("refresh").disabled = $("prepare").disabled = false;
-    $("prepare").textContent = mode === "prepare" ? "Letöltés folytatása" : "Újrapróbálás";
-    if (mode === "prepare") loadPending();
+    allowRetry();
     statusText(
       mode === "prepare"
         ? "Szünetel. A már letöltött részek megmaradnak."

@@ -74,6 +74,10 @@
         <div class="caption">
           <strong id="dimensions">Jelölj ki egy területet</strong>
           <div id="guide">Nagyíts a térképre, majd válaszd a Téglalap eszközt.</div>
+          <div id="tileLegend" hidden>
+            <div id="tileLayer"></div>
+            <div class="row"><span id="finished"></span><span id="working">Letöltés alatt</span></div>
+          </div>
         </div>
         <div id="mapWarning" role="status" hidden></div>
         <div class="coordinate">EOV · EPSG:23700 <span id="pointer"></span></div>
@@ -183,6 +187,10 @@
             </button>
           </div>
           <button class="link" id="formats" title="Fájlok és vetület beállítása">Formátumok</button>
+          <div id="transfer" hidden title="A készültség az összes kért réteg letöltött területén alapul.">
+            <div class="between"><strong id="percent"></strong><span id="eta"></span></div>
+            <progress id="bar" max="100" value="0" aria-label="A teljes csomag készültsége"></progress>
+          </div>
           <div id="status" role="status" aria-live="polite">A térkép betöltése…</div>
           <div class="between">
             <button class="primary" id="prepare" disabled>Csomag előkészítése</button

@@ -258,6 +258,31 @@ main {
 .caption strong {
   font-size: 15px;
 }
+#tileLegend {
+  font-size: 12px;
+}
+#tileLayer {
+  font-weight: 600;
+  margin-bottom: 3px;
+}
+#tileLegend .row {
+  flex-wrap: wrap;
+  gap: 2px 14px;
+}
+#tileLegend span::before {
+  content: "";
+  display: inline-block;
+  width: 10px;
+  height: 10px;
+  margin-right: 5px;
+  vertical-align: -2px;
+  background: #00a66a66;
+  border: 1px solid #006744;
+}
+#tileLegend #working::before {
+  background: #2685ff55;
+  border: 2px dashed #064bb5;
+}
 #mapWarning {
   position: absolute;
   top: 76px;
@@ -413,6 +438,35 @@ select {
   padding: 14px 22px 18px;
   box-shadow: 0 -4px 12px #112c2107;
   border-top: 1px solid var(--line);
+}
+#transfer {
+  font-variant-numeric: tabular-nums;
+  font-size: 13px;
+  margin: 6px 0 9px;
+}
+#percent {
+  color: var(--pine);
+  font-size: 16px;
+}
+#bar {
+  display: block;
+  width: 100%;
+  height: 8px;
+  margin-top: 4px;
+  appearance: none;
+  border: none;
+  background: var(--line);
+  border-radius: 6px;
+  overflow: hidden;
+}
+#bar::-webkit-progress-bar {
+  background: var(--line);
+}
+#bar::-webkit-progress-value {
+  background: var(--pine);
+}
+#bar::-moz-progress-bar {
+  background: var(--pine);
 }
 #status {
   margin: 2px 0 10px;

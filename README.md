@@ -118,6 +118,19 @@ The summary and `metadata.json` record the part and overlap counts.
 If subdivision cannot establish completeness or a geometry is invalid, no
 partial ZIP is offered. Final layers and the archive still need to fit in memory.
 
+### Tracking a download
+
+During **Csomag előkészítése**, green rectangles show completed parts of the
+current layer and a dashed blue rectangle marks the active request. The map
+legend identifies the layer. The overall percentage weights each distinct
+vector source and each requested PNG equally, using the area of finished
+parts so adaptive splits do not skew the result. It reaches 100% once the
+ZIP is ready. Pausing keeps the completed area visible.
+
+The time estimate starts after the first fresh part. It uses measured
+download time per unit area and excludes cached reads. Data density, network
+retries and final export work can change the actual completion time.
+
 ### Resuming interrupted downloads
 
 The GUI retries temporary network failures after 2, 5 and 10 seconds.

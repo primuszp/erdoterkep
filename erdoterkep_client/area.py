@@ -27,6 +27,7 @@ from .exceptions import ResponseFormatError
 from .geojson_utils import validate_features
 from .gis_export import write_layer
 from .models import WEB_MERCATOR, BBox, LayerInfo, validate_bbox
+from .progress import DownloadProgress
 from .resume import Checkpoint, Parts
 
 EOV = "EPSG:23700"
@@ -229,7 +230,13 @@ def _index_tile(rows: list[dict]) -> dict[tuple[bytes, int], dict]:
 
 
 def _download_candidates(
-    client: NebihGeoServerClient, name: str, bbox: BBox, count: int, progress: Progress, parts: Parts
+    client: NebihGeoServerClient,
+    name: str,
+    bbox: BBox,
+    count: int,
+    progress: Progress,
+    parts: Parts,
+    tracking: DownloadProgress | None,
 ) -> tuple[list[dict], dict[str, int]]:
     """Bisect the original WFS query, checking each union against its parent's hit count."""
     tiles = received = reused = 0
@@ -239,11 +246,15 @@ def _download_candidates(
     ) -> dict[tuple[bytes, int], dict]:
         nonlocal tiles, received, reused
         if expected == 0:
+            if tracking:
+                tracking.complete(bounds, cached=True)
             return {}
         if expected is None or not _needs_tiles(bounds, expected):
             saved = parts.read(bounds)
             if saved is None:
                 progress(f"{tiles + 1}. rész lekérése · {reused} mentett rész felhasználva")
+                if tracking:
+                    tracking.start(bounds)
                 hits, rows = _read_tile(client, name, bounds, expected)
                 # Record split decisions too, so no capped parent has to be requested again.
                 parts.save(bounds, json.dumps([hits, rows], allow_nan=False).encode())
@@ -252,6 +263,8 @@ def _download_candidates(
                 if rows is not None:
                     reused += 1
                     progress(f"Folytatás · {reused} mentett rész betöltve")
+            if tracking:
+                tracking.complete(bounds, cached=saved is not None, split=rows is None)
             if rows is not None:
                 tiles += 1
                 received += len(rows)
@@ -296,6 +309,7 @@ def _write_map(
     folder: Path,
     progress: Progress,
     checkpoint: Checkpoint,
+    tracking: DownloadProgress | None,
 ) -> dict:
     key = item.key
     path = folder / f"{plan.image_name(key)}.png"
@@ -316,6 +330,8 @@ def _write_map(
             cached = pixels is not None
             progress(f"{item.title} · Térképkép {row * cols + col + 1}/{tiles} · {parts.reused} mentett rész")
             if pixels is None:
+                if tracking:
+                    tracking.start(bounds)
                 pixels = client.get_raster(
                     key, bounds, width=x1 - x0, height=y1 - y0, srs=EOV, image_format="image/png"
                 )
@@ -329,6 +345,8 @@ def _write_map(
                     mosaic.paste(image.convert("RGBA"), (x0, y0))
             if not cached:
                 parts.save(bounds, pixels)
+            if tracking:
+                tracking.complete(bounds, cached=cached)
     if mosaic is not None:
         progress(f"{item.title} · {tiles} képrész egyesítése")
         mosaic.save(path)
@@ -390,12 +408,12 @@ class AreaDownload:
             self._counts[name] = count
         return self._counts[name]
 
-    def _load(self, name: str, progress: Progress) -> dict:
+    def _load(self, name: str, progress: Progress, tracking: DownloadProgress | None = None) -> dict:
         if name not in self._data:
             count = self._count(name, progress)
             parts = self.checkpoint.layer("wfs", name, count, MAX_FEATURES)
             try:
-                candidates, stats = _download_candidates(self.client, name, self.bbox, count, progress, parts)
+                candidates, stats = _download_candidates(self.client, name, self.bbox, count, progress, parts, tracking)
             except ResponseFormatError:
                 del self._counts[name]
                 raise
@@ -409,10 +427,18 @@ class AreaDownload:
             self._extras[name] = extra_fields(candidates, self._schemas.get(name, {}))
             self._data[name] = selected
             self._times[name] = _now()
+        elif tracking:
+            tracking.complete(self.bbox, cached=True)
         return self._data[name]
 
     def _vector(
-        self, plan: Selection, item: LayerInfo, folder: Path | None, log: list[dict], progress: Progress
+        self,
+        plan: Selection,
+        item: LayerInfo,
+        folder: Path | None,
+        log: list[dict],
+        progress: Progress,
+        tracking: DownloadProgress | None,
     ) -> dict:
         name, key = item.layer, item.key
         hits = self._count(name, progress)
@@ -432,7 +458,7 @@ class AreaDownload:
         }
         if folder is None:
             return report
-        source = self._load(name, progress)
+        source = self._load(name, progress, tracking)
         report.update(self._parts[name])
         rows = source["features"]
         places = []
@@ -473,7 +499,14 @@ class AreaDownload:
         write_layer(data, folder, key, plan.srs, plan.vector, plan.table, result.schema, geometry=report["geometry"])
         return report
 
-    def run(self, plan: Selection, *, prepare: bool, progress: Progress = lambda _: None) -> dict:
+    def run(
+        self,
+        plan: Selection,
+        *,
+        prepare: bool,
+        progress: Progress = lambda _: None,
+        tracking: DownloadProgress | None = None,
+    ) -> dict:
         if plan.bbox != self.bbox:
             raise ValueError("A kijelölés megváltozott.")
         self.archive = None
@@ -499,19 +532,24 @@ class AreaDownload:
         log: list[dict] = []
         with TemporaryDirectory(prefix="erdoterkep-") as temp:
             folder = Path(temp)
-            for item in plan.vectors:
+            vectors = plan.vectors
+            for index, item in enumerate(vectors, 1):
+                layer = tracking.begin(index, item.title) if tracking else None
 
                 def notify(message: str, title: str = item.title) -> None:
                     progress(f"{title} · {message}")
 
                 notify("Találatok száma")
                 with _layer_errors(item):
-                    report["layers"].append(self._vector(plan, item, folder if prepare else None, log, notify))
+                    report["layers"].append(self._vector(plan, item, folder if prepare else None, log, notify, layer))
             if not prepare:
                 return report
-            for item in plan.images:
+            for index, item in enumerate(plan.images, len(vectors) + 1):
+                layer = tracking.begin(index, item.title + " · PNG") if tracking else None
                 with _layer_errors(item):
-                    report["images"].append(_write_map(self.client, item, plan, folder, progress, self.checkpoint))
+                    report["images"].append(
+                        _write_map(self.client, item, plan, folder, progress, self.checkpoint, layer)
+                    )
             progress("ZIP-csomag összeállítása")
             if plan.enrich and plan.vectors:
                 _csv(

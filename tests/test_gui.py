@@ -10,8 +10,8 @@ from erdoterkep_client import gui
 
 
 @pytest.fixture
-def browser():
-    app = gui.create_app("token")
+def browser(tmp_path):
+    app = gui.create_app("token", cache_dir=tmp_path)
     app.testing = True
     with app.test_client() as browser:
         browser.environ_base["HTTP_X_ERDOTERKEP"] = "token"
@@ -39,7 +39,7 @@ def test_cancel_invalidates_download(browser, monkeypatch):
     started = Event()
     release = Event()
 
-    def task(self, plan, *, prepare, progress):
+    def task(self, plan, *, prepare, progress, tracking):
         started.set()
         release.wait(5)
         progress("next")
@@ -56,20 +56,35 @@ def test_cancel_invalidates_download(browser, monkeypatch):
     release.set()
     second = browser.post("/api/jobs", json=payload).get_json()["id"]
     assert browser.get(path + "/download").status_code == 404
-    for _ in range(100):
-        state = browser.get(f"/api/jobs/{second}").get_json()
-        if state["state"] != "running":
-            break
-        time.sleep(0.01)
+    state = wait_for_result(browser, f"/api/jobs/{second}")
     assert state["state"] == "ready"
     assert browser.get(f"/api/jobs/{second}/download").data == b"a zip"
 
 
-def test_retry_restart_and_acknowledge(tmp_path, monkeypatch):
+MOSAIC = {"bbox": [749000, 318000, 750900, 318500], "layers": ["erdoreszletek"], "raster": True, "prepare": True}
+
+
+def png(width, height):
     import io
 
-    import requests
     from PIL import Image
+
+    out = io.BytesIO()
+    Image.new("RGB", (width, height)).save(out, "PNG")
+    return out.getvalue()
+
+
+def wait_for_result(browser, path):
+    for _ in range(250):
+        result = browser.get(path).get_json()
+        if result["state"] != "running":
+            return result
+        time.sleep(0.01)
+    pytest.fail("worker did not finish")
+
+
+def test_retry_restart_and_acknowledge(tmp_path, monkeypatch):
+    import requests
 
     calls = []
 
@@ -77,22 +92,14 @@ def test_retry_restart_and_acknowledge(tmp_path, monkeypatch):
         calls.append(bbox)
         if len(calls) in {2, 3}:
             raise requests.Timeout("offline")
-        out = io.BytesIO()
-        Image.new("RGB", (width, height)).save(out, "PNG")
-        return out.getvalue()
+        return png(width, height)
 
     monkeypatch.setattr(gui.NebihGeoServerClient, "get_raster", download)
     monkeypatch.setattr(gui, "RETRY_DELAYS", (0,), raising=False)
-    payload = {"bbox": [749000, 318000, 750900, 318500], "layers": ["erdoreszletek"], "raster": True, "prepare": True}
 
     def submit(browser, payload):
         path = "/api/jobs/" + browser.post("/api/jobs", json=payload).get_json()["id"]
-        for _ in range(250):
-            result = browser.get(path).get_json()
-            if result["state"] != "running":
-                return path, result
-            time.sleep(0.01)
-        pytest.fail("worker did not finish")
+        return path, wait_for_result(browser, path)
 
     for run in range(2):
         app = gui.create_app("token", cache_dir=tmp_path)
@@ -102,11 +109,13 @@ def test_retry_restart_and_acknowledge(tmp_path, monkeypatch):
                 plans = browser.get("/api/pending").get_json()
                 if not run:
                     assert plans == []
-                    path, state = submit(browser, payload)
+                    path, state = submit(browser, MOSAIC)
                     assert state["state"] == "error" and calls[1] == calls[2]
+                    assert state["progress"]["active"] is None
+                    assert state["progress"]["percent"] == 50
                     assert browser.post(path + "/complete").status_code == 409
                 else:
-                    assert plans[0]["plan"]["bbox"] == payload["bbox"]
+                    assert plans[0]["plan"]["bbox"] == MOSAIC["bbox"]
                     path, state = submit(browser, {**plans[0]["plan"], "prepare": True})
                     assert state["state"] == "ready" and state["report"]["images"][0]["reused_tiles"] == 1
                     assert len(calls) == 4 and calls[-1] == calls[1]
@@ -117,3 +126,36 @@ def test_retry_restart_and_acknowledge(tmp_path, monkeypatch):
                     assert not list(tmp_path.rglob("*.part"))
         finally:
             app.extensions["jobs"].close()
+
+
+def test_live_map_progress_for_mosaic(monkeypatch, browser):
+    active = Event()
+    release = Event()
+    calls = []
+
+    def raster(self, key, bbox, *, width, height, srs, image_format):
+        calls.append(bbox)
+        if len(calls) == 2:
+            active.set()
+            release.wait(5)
+        return png(width, height)
+
+    monkeypatch.setattr(gui.NebihGeoServerClient, "get_raster", raster)
+    path = "/api/jobs/" + browser.post("/api/jobs", json=MOSAIC).get_json()["id"]
+    cursor = path + "?source=1&after=1"
+    try:
+        assert active.wait(3)
+        state = browser.get(path).get_json()
+        assert state["state"] == "running"
+        snapshot = state["progress"]
+        assert snapshot["completed"] == [list(calls[0])]
+        assert snapshot["active"] == list(calls[1])
+        assert snapshot["percent"] == 50
+        assert snapshot["eta_seconds"] >= 1
+        assert browser.get(cursor).get_json()["progress"]["completed"] == []
+    finally:
+        release.set()
+    state = wait_for_result(browser, cursor)
+    assert state["state"] == "ready"
+    assert state["progress"]["percent"] == 100
+    assert state["progress"]["completed"] == [list(calls[1])]

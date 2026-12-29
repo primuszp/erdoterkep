@@ -527,3 +527,30 @@ def test_saved_vector_parts_are_scoped_by_area_source_and_count(monkeypatch, tmp
     with pytest.raises(ValueError, match="rekord"):
         prepare(plan)
     assert len(c.vectors) == 4
+
+
+def test_progress_tracks_only_complete_leaf_tiles_across_resume(tmp_path):
+    from concurrent.futures import CancelledError
+
+    from erdoterkep_client.progress import DownloadProgress
+
+    c = Tiles()
+    c.capped = True
+    plan = selection(enrich=False)
+    first = AreaDownload(c, plan.bbox, cache_dir=tmp_path)
+    tracker = DownloadProgress(plan.bbox, 1)
+
+    def cancel(message):
+        if len(c.vectors) == 2:
+            raise CancelledError
+
+    with pytest.raises(CancelledError):
+        first.run(plan, prepare=True, progress=cancel, tracking=tracker)
+    assert tracker.snapshot()["completed"] == [c.vectors[1]]
+    assert tracker.snapshot()["percent"] == 50
+    resumed = AreaDownload(c, plan.bbox, cache_dir=tmp_path)
+    tracker = DownloadProgress(plan.bbox, 1)
+    resumed.run(plan, prepare=True, tracking=tracker)
+    assert tracker.snapshot()["completed"] == c.vectors[1:]
+    assert tracker.snapshot()["percent"] == 99
+    assert tracker.snapshot()["active"] is None

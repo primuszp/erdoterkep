@@ -2,6 +2,8 @@
 
 ## Kiadás előtt
 
+- Letöltés közben a térkép zölddel jelzi az aktuális réteg kész részeit, kék szaggatott kerettel a folyamatban lévő lekérést. Az oldalsávban a teljes csomag készültsége és a becsült hátralévő idő látható.
+
 - A térképes letöltő a megszakadt lekéréseket automatikusan újrapróbálja. A mentett vektoros és képi részek az alkalmazás újraindítása után is felhasználhatók. A Frissítés törli az adott terület mentett részeit.
 
 - A térképes letöltő automatikusan felosztja a nagy kijelöléseket. Ellenőrzi a NÉBIH teljes találatszámát, kiszűri az átfedő találatokat, és a térképképeket EOV szerint illeszti össze.
