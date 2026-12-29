@@ -7,6 +7,14 @@ own and useful even to callers who never touch :class:`NebihGeoServerClient`.
 
 from __future__ import annotations
 
+from collections.abc import Iterable
+from functools import cache
+from typing import Any
+
+from ._optional import require
+from .exceptions import ErdoterkepError
+from .models import WEB_MERCATOR, BBox, Point
+
 ERDOTERKEP_EOV_PROJ4 = (
     "+proj=somerc +lat_0=47.14439372222222 +lon_0=19.04857177777778 "
     "+k_0=0.99993 +x_0=650000 +y_0=200000 +ellps=GRS67 "
@@ -14,7 +22,13 @@ ERDOTERKEP_EOV_PROJ4 = (
 )
 
 
-def eov_to_web_mercator(eov_y: float, eov_x: float) -> tuple[float, float]:
+@cache
+def _transformer() -> Any:
+    pyproj = require("pyproj", "eov")
+    return pyproj.Transformer.from_crs(pyproj.CRS.from_proj4(ERDOTERKEP_EOV_PROJ4), WEB_MERCATOR, always_xy=True)
+
+
+def eov_to_web_mercator(eov_y: float, eov_x: float) -> Point:
     """
     Convert one EOV coordinate pair to EPSG:3857.
 
@@ -22,50 +36,46 @@ def eov_to_web_mercator(eov_y: float, eov_x: float) -> tuple[float, float]:
     +towgs84=52.17,-71.82,-14.9. The arguments follow the common map UI
     order: EOV Y/easting first, EOV X/northing second.
     """
-    try:
-        from pyproj import CRS, Transformer
-    except ImportError as exc:
-        raise RuntimeError(
-            "EOV conversion requires pyproj: python -m pip install erdoterkep-client[eov]"
-        ) from exc
+    return _transformer().transform(eov_y, eov_x)
 
-    transformer = Transformer.from_crs(
-        CRS.from_proj4(ERDOTERKEP_EOV_PROJ4),
-        CRS.from_epsg(3857),
-        always_xy=True,
-    )
-    return transformer.transform(eov_y, eov_x)
+
+def eov_corners(upper_left: Point, lower_right: Point) -> list[Point]:
+    """Project the four corners in clockwise order, starting at the upper left."""
+    left, top = upper_left
+    right, bottom = lower_right
+    return [eov_to_web_mercator(y, x) for y, x in ((left, top), (right, top), (right, bottom), (left, bottom))]
+
+
+def pad_bbox(bbox: BBox, ratio: float) -> BBox:
+    minx, miny, maxx, maxy = bbox
+    dx = (maxx - minx) * ratio
+    dy = (maxy - miny) * ratio
+    return minx - dx, miny - dy, maxx + dx, maxy + dy
+
+
+def point_bounds(points: Iterable[Point]) -> BBox:
+    """Calculate an extent without accumulating all the vertices in memory."""
+    iterator = iter(points)
+    try:
+        minx, miny = maxx, maxy = next(iterator)
+    except StopIteration:
+        raise ErdoterkepError("Cannot determine bbox from an empty geometry set") from None
+    for x, y in iterator:
+        minx, maxx = min(minx, x), max(maxx, x)
+        miny, maxy = min(miny, y), max(maxy, y)
+    return minx, miny, maxx, maxy
 
 
 def eov_bbox_to_web_mercator(
-    upper_left: tuple[float, float],
-    lower_right: tuple[float, float],
+    upper_left: Point,
+    lower_right: Point,
     *,
     padding_ratio: float = 0.0,
-) -> tuple[float, float, float, float]:
+) -> BBox:
     """
     Convert upper-left/lower-right EOV map coordinates to EPSG:3857 bbox.
 
     Input coordinate order is EOV Y, EOV X, matching the numeric order most
     Hungarian map UIs show for EOV coordinates.
     """
-    left, top = upper_left
-    right, bottom = lower_right
-    corners = [
-        eov_to_web_mercator(left, top),
-        eov_to_web_mercator(right, top),
-        eov_to_web_mercator(right, bottom),
-        eov_to_web_mercator(left, bottom),
-    ]
-    xs = [point[0] for point in corners]
-    ys = [point[1] for point in corners]
-    minx, maxx = min(xs), max(xs)
-    miny, maxy = min(ys), max(ys)
-    if padding_ratio:
-        pad_x = (maxx - minx) * padding_ratio
-        pad_y = (maxy - miny) * padding_ratio
-        minx -= pad_x
-        maxx += pad_x
-        miny -= pad_y
-        maxy += pad_y
-    return minx, miny, maxx, maxy
+    return pad_bbox(point_bounds(eov_corners(upper_left, lower_right)), padding_ratio)

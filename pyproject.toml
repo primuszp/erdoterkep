@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77.0.3"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -21,6 +21,9 @@ classifiers = [
   "Programming Language :: Python :: 3.10",
   "Programming Language :: Python :: 3.11",
   "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Programming Language :: Python :: 3.14",
+  "Typing :: Typed",
   "Topic :: Scientific/Engineering :: GIS",
 ]
 dependencies = [
@@ -36,16 +39,8 @@ plot = ["matplotlib>=3.8", "pillow>=10.0"]
 excel = ["openpyxl>=3.1"]
 shp = ["pyshp>=2.3"]
 gpkg = ["geopandas", "pyogrio"]
-all = [
-  "pyproj>=3.6",
-  "matplotlib>=3.8",
-  "pillow>=10.0",
-  "openpyxl>=3.1",
-  "pyshp>=2.3",
-  "geopandas",
-  "pyogrio",
-]
-dev = ["ruff>=0.5", "build>=1.2", "pytest>=8.0"]
+all = ["erdoterkep-client[eov,plot,excel,shp,gpkg]"]
+dev = ["ruff>=0.9", "build>=1.2", "pytest>=8.0", "mypy>=1.13", "types-requests"]
 
 [project.scripts]
 erdoterkep = "erdoterkep_client:main"
@@ -58,6 +53,16 @@ Erdoterkep = "https://erdoterkep.nebih.gov.hu/"
 [tool.setuptools]
 packages = ["erdoterkep_client"]
 
+[tool.setuptools.package-data]
+erdoterkep_client = ["py.typed"]
+
+[tool.mypy]
+python_version = "3.10"
+check_untyped_defs = true
+
 [tool.ruff]
 line-length = 120
 target-version = "py310"
+
+[tool.ruff.lint]
+extend-select = ["I", "UP", "B"]

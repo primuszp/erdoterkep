@@ -8,19 +8,47 @@ import re
 from pathlib import Path
 from typing import Any
 
-from .exceptions import ResponseFormatError
+from ._optional import require
+from .geojson_utils import properties, validate_features
+from .models import WEB_MERCATOR, BBox, OutputFormat
+
+
+def output_path(path: str | Path) -> Path:
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    return target
+
+
+def _geopandas() -> Any:
+    require("pyogrio", "gpkg")
+    return require("geopandas", "gpkg")
+
+
+def vector_output_format(fmt: str) -> OutputFormat:
+    """Check optional writers before sending a WFS request."""
+    if fmt == "gml2":
+        return "GML2"
+    if fmt == "gml3":
+        return "GML3"
+    if fmt == "gpkg":
+        _geopandas()
+    elif fmt == "shp":
+        require("shapefile", "shp")
+    elif fmt != "geojson":
+        raise ValueError(f"Unsupported vector file format: {fmt}")
+    return "application/json"
 
 
 def save_geojson(data: dict[str, Any], path: str | Path) -> None:
-    Path(path).write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    save_text(json.dumps(data, ensure_ascii=False, indent=2), path)
 
 
 def save_text(data: str, path: str | Path) -> None:
-    Path(path).write_text(data, encoding="utf-8")
+    output_path(path).write_text(data, encoding="utf-8")
 
 
 def save_bytes(data: bytes, path: str | Path) -> None:
-    Path(path).write_bytes(data)
+    output_path(path).write_bytes(data)
 
 
 def feature_records(geojson: dict[str, Any], include_geometry: bool = False) -> list[dict[str, Any]]:
@@ -29,10 +57,7 @@ def feature_records(geojson: dict[str, Any], include_geometry: bool = False) -> 
     for index, feature in enumerate(geojson.get("features", []), start=1):
         if not isinstance(feature, dict):
             continue
-        props = feature.get("properties") or {}
-        if not isinstance(props, dict):
-            props = {}
-        record = {"feature_index": index, **props}
+        record = {"feature_index": index, **properties(feature)}
         if include_geometry:
             geometry = feature.get("geometry")
             record["geometry"] = json.dumps(geometry, ensure_ascii=False) if geometry else None
@@ -40,36 +65,28 @@ def feature_records(geojson: dict[str, Any], include_geometry: bool = False) -> 
     return records
 
 
+def _table(geojson: dict[str, Any], include_geometry: bool) -> tuple[list[str], list[dict[str, Any]]]:
+    records = feature_records(geojson, include_geometry)
+    return sorted({key for record in records for key in record}), records
+
+
 def save_csv(geojson: dict[str, Any], path: str | Path, include_geometry: bool = False) -> None:
-    records = feature_records(geojson, include_geometry=include_geometry)
-    output_path = Path(path)
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    fieldnames = sorted({key for record in records for key in record})
-    with output_path.open("w", newline="", encoding="utf-8-sig") as handle:
-        writer = csv.DictWriter(handle, fieldnames=fieldnames)
+    fields, records = _table(geojson, include_geometry)
+    with output_path(path).open("w", newline="", encoding="utf-8-sig") as handle:
+        writer = csv.DictWriter(handle, fieldnames=fields)
         writer.writeheader()
         writer.writerows(records)
 
 
 def save_excel(geojson: dict[str, Any], path: str | Path, include_geometry: bool = False) -> None:
-    try:
-        from openpyxl import Workbook
-    except ImportError as exc:
-        raise RuntimeError(
-            "Excel export requires openpyxl: python -m pip install erdoterkep-client[excel]"
-        ) from exc
-
-    records = feature_records(geojson, include_geometry=include_geometry)
-    output_path = Path(path)
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    workbook = Workbook()
+    workbook = require("openpyxl", "excel").Workbook()
     sheet = workbook.active
     sheet.title = "features"
-    fieldnames = sorted({key for record in records for key in record})
-    sheet.append(fieldnames)
+    fields, records = _table(geojson, include_geometry)
+    sheet.append(fields)
     for record in records:
-        sheet.append([record.get(field) for field in fieldnames])
-    workbook.save(output_path)
+        sheet.append([record.get(field) for field in fields])
+    workbook.save(output_path(path))
 
 
 def save_table(geojson: dict[str, Any], path: str | Path, include_geometry: bool = False) -> None:
@@ -80,26 +97,34 @@ def save_table(geojson: dict[str, Any], path: str | Path, include_geometry: bool
     save_csv(geojson, path, include_geometry=include_geometry)
 
 
-def save_geopackage(geojson: dict[str, Any], path: str | Path, srs: str = "EPSG:3857") -> int:
-    try:
-        import geopandas as gpd
-    except ImportError as exc:
-        raise RuntimeError(
-            "GeoPackage export requires optional dependencies: "
-            "python -m pip install erdoterkep-client[gpkg]"
-        ) from exc
-
-    output_path = Path(path)
-    gdf = gpd.GeoDataFrame.from_features(geojson.get("features", []), crs=srs)
-    gdf.to_file(output_path, driver="GPKG", layer=output_path.stem)
+def save_geopackage(geojson: dict[str, Any], path: str | Path, srs: str = WEB_MERCATOR) -> int:
+    gpd = _geopandas()
+    features = validate_features(geojson)
+    if features:
+        gdf = gpd.GeoDataFrame.from_features(features, crs=srs)
+    else:
+        gdf = gpd.GeoDataFrame(geometry=[], crs=srs)
+    target = output_path(path)
+    gdf.to_file(target, driver="GPKG", layer=target.stem, engine="pyogrio")
     return len(gdf)
 
 
-def _resolve_shapefile_path(path: Path, layer: str) -> Path:
+def shapefile_path(path: Path, layer: str) -> Path:
     if path.suffix.lower() == ".shp":
         return path
     safe_layer = re.sub(r"[^0-9A-Za-z_]+", "_", layer.split(":")[-1]).strip("_")
     return path / f"{safe_layer or 'erdoterkep'}.shp"
+
+
+def shapefile_parts(path: Path) -> dict[str, Path]:
+    return {
+        "geometry": path,
+        "attributes": path.with_suffix(".dbf"),
+        "index": path.with_suffix(".shx"),
+        "projection": path.with_suffix(".prj"),
+        "encoding": path.with_suffix(".cpg"),
+        "metadata": path.with_name(f"{path.stem}_metadata.json"),
+    }
 
 
 def _short_dbf_name(name: str, used: set[str]) -> str:
@@ -121,23 +146,9 @@ def _short_dbf_name(name: str, used: set[str]) -> str:
 
 
 def _shapefile_field_map(features: list[dict[str, Any]]) -> dict[str, str]:
-    original_names: list[str] = []
-    seen: set[str] = set()
-    for feature in features:
-        props = feature.get("properties", {})
-        if not isinstance(props, dict):
-            continue
-        for name in props:
-            if name not in seen:
-                seen.add(name)
-                original_names.append(name)
-
-    field_map: dict[str, str] = {}
+    names = dict.fromkeys(name for feature in features for name in properties(feature))
     used: set[str] = set()
-    for original_name in original_names:
-        short_name = _short_dbf_name(original_name, used)
-        field_map[short_name] = original_name
-    return field_map
+    return {_short_dbf_name(name, used): name for name in names}
 
 
 def _dbf_field_spec(values: list[Any]) -> tuple[str, int, int]:
@@ -155,19 +166,6 @@ def _dbf_value(value: Any) -> Any:
     if value is None or isinstance(value, (bool, int, float, str)):
         return value
     return json.dumps(value, ensure_ascii=False)
-
-
-def _write_geojson_polygon(writer: Any, geometry: dict[str, Any]) -> None:
-    geom_type = geometry.get("type")
-    coordinates = geometry.get("coordinates")
-    if geom_type == "Polygon":
-        writer.poly(coordinates)
-        return
-    if geom_type == "MultiPolygon":
-        parts = [ring for polygon in coordinates for ring in polygon]
-        writer.poly(parts)
-        return
-    raise ValueError(f"Shapefile export supports Polygon/MultiPolygon, got: {geom_type}")
 
 
 _KNOWN_PRJ = {
@@ -200,36 +198,31 @@ def _write_shapefile_metadata(
     shp_path: Path,
     layer: str,
     srs: str,
-    bbox: tuple[float, float, float, float] | None,
+    bbox: BBox | None,
     cql_filter: str | None,
     field_map: dict[str, str],
     feature_count: int,
 ) -> None:
+    parts = shapefile_parts(shp_path)
+    metadata_path = parts.pop("metadata")
     metadata = {
         "layer": layer,
         "srs": srs,
         "bbox": bbox,
         "cql_filter": cql_filter,
         "feature_count": feature_count,
-        "shapefile_parts": {
-            "geometry": shp_path.name,
-            "attributes": f"{shp_path.stem}.dbf",
-            "index": f"{shp_path.stem}.shx",
-            "projection": f"{shp_path.stem}.prj",
-            "encoding": f"{shp_path.stem}.cpg",
-        },
+        "shapefile_parts": {key: part.name for key, part in parts.items()},
         "dbf_field_map": field_map,
     }
-    metadata_path = shp_path.with_name(f"{shp_path.stem}_metadata.json")
-    metadata_path.write_text(json.dumps(metadata, ensure_ascii=False, indent=2), encoding="utf-8")
+    save_geojson(metadata, metadata_path)
 
 
 def save_shapefile(
     data: dict[str, Any],
     path: str | Path,
     layer: str,
-    srs: str = "EPSG:3857",
-    bbox: tuple[float, float, float, float] | None = None,
+    srs: str = WEB_MERCATOR,
+    bbox: BBox | None = None,
     cql_filter: str | None = None,
 ) -> int:
     """
@@ -238,38 +231,38 @@ def save_shapefile(
     DBF field names are shortened to the 10-character limit; the original
     names are preserved in a sidecar ``*_metadata.json`` file.
     """
-    try:
-        import shapefile
-    except ImportError as exc:
-        raise RuntimeError(
-            "Shapefile export requires pyshp: python -m pip install erdoterkep-client[shp]"
-        ) from exc
-
-    features = data.get("features", [])
-    if not isinstance(features, list):
-        raise ResponseFormatError("GeoJSON response does not contain a valid feature list")
-
-    shp_path = _resolve_shapefile_path(Path(path), layer)
-    shp_path.parent.mkdir(parents=True, exist_ok=True)
+    shapefile = require("shapefile", "shp")
+    features = validate_features(data)
+    # Check every geometry before opening (and truncating) a previous export.
+    for feature in features:
+        geometry = feature.get("geometry")
+        if geometry is not None and (
+            not isinstance(geometry, dict)
+            or geometry.get("type") not in {"Polygon", "MultiPolygon"}
+            or not geometry.get("coordinates")
+        ):
+            raise ValueError("Shapefile export requires non-empty Polygon/MultiPolygon geometries or null")
     field_map = _shapefile_field_map(features)
+    shp_path = output_path(shapefile_path(Path(path), layer))
 
     with shapefile.Writer(str(shp_path), shapeType=shapefile.POLYGON, encoding="utf-8") as writer:
+        if not field_map:
+            writer.field("FID", "N", size=18)
         for short_name, original_name in field_map.items():
-            values = [
-                feature.get("properties", {}).get(original_name)
-                for feature in features
-                if isinstance(feature, dict)
-            ]
+            values = [properties(feature).get(original_name) for feature in features]
             field_type, size, decimal = _dbf_field_spec(values)
             writer.field(short_name, field_type, size=size, decimal=decimal)
 
-        for feature in features:
-            geometry = feature.get("geometry") if isinstance(feature, dict) else None
-            if not geometry:
-                continue
-            _write_geojson_polygon(writer, geometry)
-            props = feature.get("properties", {})
-            writer.record(*[_dbf_value(props.get(original_name)) for original_name in field_map.values()])
+        for index, feature in enumerate(features, start=1):
+            geometry = feature.get("geometry")
+            if geometry is None:
+                writer.null()
+            else:
+                # The GeoJSON writer also converts ring orientation to the ESRI convention.
+                writer.shape(geometry)
+            props = properties(feature)
+            values = [_dbf_value(props.get(name)) for name in field_map.values()]
+            writer.record(*(values or [index]))
 
     _write_prj(shp_path, srs)
     shp_path.with_suffix(".cpg").write_text("UTF-8", encoding="ascii")

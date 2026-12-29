@@ -18,7 +18,7 @@ Python client for the public [NÉBIH Erdőtérkép](https://erdoterkep.nebih.gov
 
 ## Installation
 
-The base package only needs `requests` — that alone covers every WFS/WMS download
+Requires Python 3.10 or later. The base package only needs `requests` — that alone covers every WFS/WMS download
 (GeoJSON, GML, PNG/JPEG/SVG raster) plus CSV export (the `csv` module is part of the
 standard library). Every other feature is an optional extra, since each one is only
 needed for a specific capability:
@@ -46,33 +46,44 @@ If a package required for some feature is missing, the method you called (e.g.
 `eov_to_web_mercator`, `plot_on_osm_basemap`, `save_excel`) raises a clear error telling
 you which extra to install — you don't need to guess up front what you'll need.
 
-For development (`ruff`, `pytest`, `build`):
+To run the development checks from a checkout:
 
 ```powershell
 python -m pip install -e ".[dev,all]"
-pytest
+python -m pytest -q
+python -m ruff check erdoterkep_client tests
+python -m ruff format --check erdoterkep_client tests
+python -m mypy erdoterkep_client
+python -m build
 ```
 
 ## Quick Python example
 
+Install the `eov` extra for this example. The context manager closes the HTTP session.
+The returned data remains available for offline export and plotting.
+
 ```python
 from erdoterkep_client import NebihGeoServerClient
 
-client = NebihGeoServerClient()
-
-result = client.query_eov(
-    layer="erdoreszletek",
-    upper_left=(749957, 319441),
-    lower_right=(750289, 318868),
-    vector=True,
-    raster=False,
-    max_features=1000,
-)
+with NebihGeoServerClient() as client:
+    result = client.query_eov(
+        layer="erdoreszletek",
+        upper_left=(749957, 319441),
+        lower_right=(750289, 318868),
+        raster=False,
+        max_features=1000,
+    )
 
 result.save_vector("erdoreszletek.geojson")
 result.save_table("erdoreszletek.csv")
 print(result.feature_count)
 ```
+
+Use `get_vector()` for a GeoJSON dictionary and `get_features(..., output_format="GML3")` for raw GML.
+A bounding box uses `(minx, miny, maxx, maxy)` in the requested CRS. When you supply both
+`bbox` and `cql_filter`, the client looks up the geometry field with `DescribeFeatureType`
+once per layer and client, then combines the conditions in a single CQL expression.
+The filter applies to WFS features. WMS rendering uses the selected layer and style.
 
 ## Shapefile export
 
@@ -98,6 +109,8 @@ print(count)
 
 Shapefile field names may be shortened due to the DBF sidecar's 10-character limit. The
 original field name mapping is written to the resulting `*_metadata.json` file.
+Polygon and MultiPolygon geometries are supported. A feature with null geometry retains
+its attribute row. Exports with no attributes include a generated `FID` column.
 
 ## OSM basemap plot
 
@@ -114,11 +127,20 @@ client.plot_on_osm_basemap(
 )
 ```
 
+Pass a mapping such as `{"erdoreszletek": geojson}` instead of a list of layer names to
+reuse previously downloaded EPSG:3857 features. The basemap still requires a network connection.
+
 ## Command-line usage
 
 If you installed the project with `python -m pip install .`, the `erdoterkep` command is
 also available. Without installing, from a source checkout, the same thing runs as
 `python -m erdoterkep_client`.
+
+The CLI reuses one GeoJSON response for vector export, tables and plots, including
+`--osm-plot`. GML with a table or plot needs one additional GeoJSON request.
+Use `--both` with any vector format and optionally set `--raster-out`. Default paths
+use the selected formats' extensions. Give each output a distinct path.
+Raster plots support PNG and JPEG. SVG is available for direct download.
 
 Layer catalog:
 
@@ -209,7 +231,7 @@ Forest damage (`erdokar` group, one layer per year): `erdokar_2021`, `erdokar_20
 Their default style is `kar_sum_kar` (total damage extent); earlier years also offer
 styles for specific damage types (e.g. `kar_rovar`, `kar_korokozo`, `kar_abiotikus`,
 `kar_gerinces`, `kar_emberi`, `kar_novenyi`, `kar_fapusztul`, `kar_ismeretlen`,
-`kar_vedekezes`) — request these via the `style` parameter of `get_raster`/`get_thematic_map`.
+`kar_vedekezes`) — request these via the `style` parameter of `get_raster`.
 
 Regional divisions (`tajbeosztas` group):
 
@@ -298,11 +320,12 @@ everything from one place.
 
 ## Error handling
 
-Every exception raised by this library derives from a common `ErdoterkepError` base
-class, so a single `except ErdoterkepError` catches all library-specific errors:
+Catch `ErdoterkepError` for library-specific errors. Invalid arguments can raise
+`ValueError`. HTTP and filesystem failures keep their original
+`requests.RequestException` and `OSError` types.
 
 ```python
-from erdoterkep_client import ErdoterkepError, LayerCapabilityError, UnknownLayerError
+from erdoterkep_client import ErdoterkepError, LayerCapabilityError
 
 try:
     client.get_features("tuzgyujtas_terkep")
@@ -319,6 +342,7 @@ catch them unchanged:
 - `UnknownLayerError` — `ErdoterkepError` + `KeyError` (e.g. `get_erdokar(2022)`, an unsupported year).
 - `LayerCapabilityError` — `ErdoterkepError` + `ValueError` (the vector/raster check above).
 - `ResponseFormatError` — `ErdoterkepError` + `RuntimeError` (the server responded in an unexpected format).
+- `MissingDependencyError` — `ErdoterkepError` + `RuntimeError` with the installation command for the missing extra.
 
 ## Notes
 

@@ -1,12 +1,6 @@
-"""Exception hierarchy for erdoterkep_client.
+"""Library errors also inherit the built-in error types used by earlier releases.
 
-Every exception raised by this package derives from :class:`ErdoterkepError`
-so callers can catch it with a single ``except ErdoterkepError`` if they want
-to distinguish library errors from unrelated bugs. Each subclass also derives
-from the closest built-in exception type (``KeyError``, ``ValueError``,
-``RuntimeError``) that earlier versions of this package raised, so existing
-``except ValueError`` / ``except RuntimeError`` call sites keep working
-unchanged.
+Argument, HTTP and filesystem errors retain their native types.
 """
 
 from __future__ import annotations
@@ -26,3 +20,7 @@ class LayerCapabilityError(ErdoterkepError, ValueError):
 
 class ResponseFormatError(ErdoterkepError, RuntimeError):
     """Raised when a server response does not match the expected format."""
+
+
+class MissingDependencyError(ErdoterkepError, RuntimeError):
+    """Raised when an optional feature cannot load a required package."""

@@ -1,5 +1,14 @@
 # Changelog
 
+## Kiadás előtt
+
+- A CLI közös GeoJSON-válaszból készíti az exportot, a táblázatot és az ábrát. A `--both` figyelembe veszi a vektorformátumot, az ütköző kimeneti útvonalakat a program elutasítja.
+- A WFS a térbeli és a CQL-szűrést egy feltételbe vonja össze. A geometriamező nevét a kliens rétegenként egyszer kéri le.
+- Közös WMS-paraméterezés és stílusválasztás, helyes képpontok a térkép szélén, javított OSM-illesztés és JPEG-ábrázolás.
+- A Shapefile megőrzi a geometria nélküli rekordokat is. Az üres találati lista exportálható.
+- A kliens `with` blokkal használható. A GeoServer hibaüzeneteihez `ResponseFormatError`, a hiányzó extrákhoz `MissingDependencyError` tartozik.
+- A csomag tartalmazza a `py.typed` jelölőt. Az alaptelepítés egyetlen közvetlen függősége továbbra is a `requests`.
+
 ## 0.3.0
 
 Belső átalakítás, professzionálisabb Python API és karbantarthatóság érdekében. A magas szintű

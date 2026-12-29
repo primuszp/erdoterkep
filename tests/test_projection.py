@@ -9,9 +9,9 @@ pytest.importorskip("pyproj")
 from erdoterkep_client.projection import eov_bbox_to_web_mercator, eov_to_web_mercator
 
 
-def test_eov_to_web_mercator_returns_finite_coordinates() -> None:
+def test_eov_projection_matches_original_client() -> None:
     x, y = eov_to_web_mercator(eov_y=650000, eov_x=200000)
-    assert isinstance(x, float) and isinstance(y, float)
+    assert (x, y) == pytest.approx((2120352.69, 5965630.72), abs=0.01)
 
 
 def test_eov_bbox_to_web_mercator_orders_min_max_correctly() -> None:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import AbstractContextManager
 from functools import partialmethod
 from pathlib import Path
 from typing import Any, Literal
@@ -10,14 +11,67 @@ from xml.etree import ElementTree
 
 import requests
 
-from . import catalog, export, projection, tiles
+from . import catalog, export, plotting, projection, tiles
 from .exceptions import ResponseFormatError, UnknownLayerError
-from .geojson_utils import geojson_bbox, iter_geojson_rings, iter_properties
-from .models import ErdoterkepResult, LayerInfo, MapRequest
+from .geojson_utils import geojson_bbox, iter_geojson_rings, iter_properties, validate_features
+from .models import (
+    DEFAULT_HEIGHT,
+    DEFAULT_IMAGE_FORMAT,
+    DEFAULT_WIDTH,
+    WEB_MERCATOR,
+    BBox,
+    ErdoterkepResult,
+    ImageFormat,
+    LayerInfo,  # noqa: F401 - compatibility import
+    MapRequest,
+    OutputFormat,
+    Point,
+    VectorFileFormat,
+    validate_bbox,
+)
 
-OutputFormat = Literal["application/json", "json", "GML2", "GML3"]
-VectorFileFormat = Literal["geojson", "gml2", "gml3", "gpkg", "shp"]
-ImageFormat = Literal["image/png", "image/png8", "image/jpeg", "image/svg+xml"]
+Endpoint = Literal["wms", "wfs"]
+
+
+def _parse_xml(text: str) -> ElementTree.Element:
+    try:
+        return ElementTree.fromstring(text)
+    except ElementTree.ParseError as exc:
+        raise ResponseFormatError("Invalid GeoServer XML") from exc
+
+
+def _json_object(response: requests.Response) -> dict[str, Any]:
+    try:
+        data = response.json()
+    except ValueError as exc:
+        raise ResponseFormatError("Expected a JSON response") from exc
+    if not isinstance(data, dict):
+        raise ResponseFormatError("Expected a JSON object")
+    return data
+
+
+def _check_download(response: requests.Response) -> None:
+    prefix = response.content[:128].lstrip().lower()
+    if (
+        not prefix
+        or prefix.startswith((b"<html", b"<!doctype html"))
+        or response.headers.get("Content-Type", "").lower().startswith("text/html")
+    ):
+        raise ResponseFormatError("Expected map or feature data, received an empty or HTML response")
+
+
+def _check_service_error(response: requests.Response) -> None:
+    # GeoServer can send an OGC exception document with HTTP status 200.
+    prefix = response.content[:1024]
+    if b"ExceptionReport" not in prefix and b"ServiceException" not in prefix:
+        return
+    try:
+        root = ElementTree.fromstring(response.content)
+    except ElementTree.ParseError:
+        return
+    if root.tag.split("}")[-1] in {"ExceptionReport", "ServiceExceptionReport", "ServiceException"}:
+        raise ResponseFormatError("GeoServer error: " + " ".join(root.itertext()).strip()[:500])
+
 
 # Re-exported for backward compatibility; see erdoterkep_client.catalog for the source of truth.
 LAYER_CATALOG = catalog.LAYER_CATALOG
@@ -25,7 +79,7 @@ LAYER_ALIASES = catalog.LAYER_ALIASES
 SUPPORTED_LAYERS = catalog.SUPPORTED_LAYERS
 
 
-class NebihGeoServerClient:
+class NebihGeoServerClient(AbstractContextManager["NebihGeoServerClient"]):
     """Small helper around the public NÉBIH GeoServer WMS/WFS endpoints."""
 
     def __init__(
@@ -36,22 +90,20 @@ class NebihGeoServerClient:
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
+        self._geometry_names: dict[str, str] = {}
         self.session = requests.Session()
         self.session.headers.update({"User-Agent": user_agent})
 
-    # -- Layer catalog (thin delegators to the stateless erdoterkep_client.catalog module) --
+    def close(self) -> None:
+        """Release the HTTP connection pool."""
+        self.session.close()
 
-    def resolve_layer(self, layer: str) -> str:
-        """Resolve a catalog key, Hungarian alias, or raw GeoServer layer name."""
-        return catalog.resolve_layer(layer)
+    def __exit__(self, exc_type: object, exc_value: object, traceback: object) -> None:
+        self.close()
 
-    def layer_info(self, layer: str) -> LayerInfo | None:
-        """Return catalog metadata for a known key, alias, or raw layer."""
-        return catalog.layer_info(layer)
-
-    def list_catalog_layers(self, group: str | None = None) -> list[LayerInfo]:
-        """Return the built-in friendly layer catalog."""
-        return catalog.list_catalog_layers(group)
+    resolve_layer = staticmethod(catalog.resolve_layer)
+    layer_info = staticmethod(catalog.layer_info)
+    list_catalog_layers = staticmethod(catalog.list_catalog_layers)
 
     # -- Low-level WMS/WFS plumbing --
 
@@ -69,23 +121,34 @@ class NebihGeoServerClient:
         return layer if ":" in layer else f"nebih:{layer}"
 
     @staticmethod
-    def bbox_string(bbox: tuple[float, float, float, float], srs: str | None = None) -> str:
+    def bbox_string(bbox: BBox, srs: str | None = None) -> str:
         raw = ",".join(str(v) for v in bbox)
         return f"{raw},{srs}" if srs else raw
 
-    def build_url(self, endpoint: Literal["wms", "wfs"], params: dict[str, Any]) -> str:
-        base = self.wms_url if endpoint == "wms" else self.wfs_url
-        return f"{base}?{urlencode(params)}"
+    def _endpoint_url(self, endpoint: Endpoint) -> str:
+        if endpoint == "wms":
+            return self.wms_url
+        if endpoint == "wfs":
+            return self.wfs_url
+        raise ValueError(f"Unknown endpoint: {endpoint}")
 
-    def request(self, endpoint: Literal["wms", "wfs"], params: dict[str, Any]) -> requests.Response:
-        url = self.wms_url if endpoint == "wms" else self.wfs_url
-        response = self.session.get(url, params=params, timeout=self.timeout)
+    def build_url(self, endpoint: Endpoint, params: dict[str, Any]) -> str:
+        return f"{self._endpoint_url(endpoint)}?{urlencode(params)}"
+
+    def request(self, endpoint: Endpoint, params: dict[str, Any]) -> requests.Response:
+        response = self.session.get(self._endpoint_url(endpoint), params=params, timeout=self.timeout)
         response.raise_for_status()
+        _check_service_error(response)
         return response
 
+    def _wfs_params(self, operation: str, layer: str | None = None) -> dict[str, Any]:
+        params = {"service": "WFS", "version": "1.1.0", "request": operation}
+        if layer is not None:
+            params["typeName"] = self.typename(self.resolve_layer(layer))
+        return params
+
     def wfs_capabilities(self) -> str:
-        params = {"service": "WFS", "version": "1.1.0", "request": "GetCapabilities"}
-        return self.request("wfs", params).text
+        return self.request("wfs", self._wfs_params("GetCapabilities")).text
 
     def wms_capabilities(self) -> str:
         params = {"service": "WMS", "version": "1.1.1", "request": "GetCapabilities"}
@@ -93,30 +156,25 @@ class NebihGeoServerClient:
 
     def list_wfs_layers(self) -> list[str]:
         """Return WFS layer names advertised by GetCapabilities."""
-        xml = self.wfs_capabilities()
-        root = ElementTree.fromstring(xml)
-        namespaces = {
-            "wfs": "http://www.opengis.net/wfs",
-            "ows": "http://www.opengis.net/ows",
-        }
-        names: list[str] = []
-        for node in root.findall(".//wfs:FeatureType/wfs:Name", namespaces):
-            if node.text:
-                names.append(node.text)
-        if not names:
-            for node in root.findall(".//ows:FeatureType/ows:Name", namespaces):
-                if node.text:
-                    names.append(node.text)
-        return names
+        root = _parse_xml(self.wfs_capabilities())
+        return [node.text for node in root.findall(".//{*}FeatureType/{*}Name") if node.text]
 
     def describe_feature_type(self, layer: str) -> str:
-        params = {
-            "service": "WFS",
-            "version": "1.1.0",
-            "request": "DescribeFeatureType",
-            "typeName": self.typename(layer),
-        }
-        return self.request("wfs", params).text
+        return self.request("wfs", self._wfs_params("DescribeFeatureType", layer)).text
+
+    def _geometry_name(self, typename: str) -> str:
+        """Resolve the geometry column once per WFS feature type."""
+        if typename not in self._geometry_names:
+            schema = _parse_xml(self.describe_feature_type(typename))
+            for field in schema.findall(".//{*}element"):
+                field_type = field.get("type", "")
+                name = field.get("name")
+                if name and field_type.startswith("gml:") and field_type.endswith("PropertyType"):
+                    self._geometry_names[typename] = name
+                    break
+            else:
+                raise ResponseFormatError(f"No geometry field advertised for {typename}")
+        return self._geometry_names[typename]
 
     # -- WFS vector access --
 
@@ -124,8 +182,8 @@ class NebihGeoServerClient:
         self,
         layer: str,
         *,
-        bbox: tuple[float, float, float, float] | None = None,
-        srs: str = "EPSG:3857",
+        bbox: BBox | None = None,
+        srs: str = WEB_MERCATOR,
         output_format: OutputFormat = "application/json",
         max_features: int | None = None,
         cql_filter: str | None = None,
@@ -137,16 +195,17 @@ class NebihGeoServerClient:
         returns raw text.
         """
         catalog.require_capability(layer, "vector")
-        params: dict[str, Any] = {
-            "service": "WFS",
-            "version": "1.1.0",
-            "request": "GetFeature",
-            "typeName": self.typename(self.resolve_layer(layer)),
-            "srsName": srs,
-            "outputFormat": output_format,
-        }
+        params = self._wfs_params("GetFeature", layer)
+        params.update(srsName=srs, outputFormat=output_format)
         if bbox is not None:
-            params["bbox"] = self.bbox_string(bbox, srs)
+            validate_bbox(bbox)
+            if cql_filter:
+                # GeoServer rejects separate BBOX and CQL_FILTER parameters.
+                field = self._geometry_name(params["typeName"]).replace('"', '""')
+                crs = srs.replace("'", "''")
+                cql_filter = f"""BBOX("{field}",{self.bbox_string(bbox)},'{crs}') AND ({cql_filter})"""
+            else:
+                params["bbox"] = self.bbox_string(bbox, srs)
         if max_features is not None:
             params["maxFeatures"] = int(max_features)
         if cql_filter:
@@ -154,15 +213,18 @@ class NebihGeoServerClient:
 
         response = self.request("wfs", params)
         if output_format in {"application/json", "json"}:
-            return response.json()
+            data = _json_object(response)
+            validate_features(data)
+            return data
+        _check_download(response)
         return response.text
 
     def get_vector(
         self,
         layer: str,
         *,
-        bbox: tuple[float, float, float, float] | None = None,
-        srs: str = "EPSG:3857",
+        bbox: BBox | None = None,
+        srs: str = WEB_MERCATOR,
         max_features: int | None = None,
         cql_filter: str | None = None,
     ) -> dict[str, Any]:
@@ -184,25 +246,24 @@ class NebihGeoServerClient:
     def get_raster(
         self,
         layer: str,
-        bbox: tuple[float, float, float, float],
+        bbox: BBox,
         *,
-        width: int = 1600,
-        height: int = 900,
-        srs: str = "EPSG:3857",
+        width: int = DEFAULT_WIDTH,
+        height: int = DEFAULT_HEIGHT,
+        srs: str = WEB_MERCATOR,
         style: str = "",
-        image_format: ImageFormat = "image/png8",
+        image_format: ImageFormat = DEFAULT_IMAGE_FORMAT,
         transparent: bool = True,
     ) -> bytes:
         """Simple WMS raster request returning image bytes."""
-        info = self.layer_info(layer)
         return self.get_map(
             MapRequest(
-                layer=self.resolve_layer(layer),
+                layer=layer,
                 bbox=bbox,
                 width=width,
                 height=height,
                 srs=srs,
-                style=style or (info.style if info else ""),
+                style=style,
             ),
             image_format=image_format,
             transparent=transparent,
@@ -210,15 +271,7 @@ class NebihGeoServerClient:
 
     # -- Catalog shortcuts --
     #
-    # These bind get_vector/get_raster to a fixed catalog key with
-    # functools.partialmethod instead of hand-written wrapper bodies, so
-    # adding one is a single line and there is nothing to keep in sync.
-    # The bound keyword defaults (e.g. max_features=1000) can still be
-    # overridden by the caller like any other keyword argument.
-    # Note: functools.partial rebuilds a plain "partial(...)" docstring on
-    # every attribute access, so assigning __doc__ here would silently do
-    # nothing useful (verified) — see LAYER_CATALOG / README for what each
-    # catalog key actually contains.
+    # Callers can override the bound keyword defaults.
     get_erdoreszletek = partialmethod(get_vector, "erdoreszletek", max_features=1000)
     get_erdotagok = partialmethod(get_vector, "erdotagok", max_features=1000)
     get_szabad_rendelkezesu_erdok = partialmethod(get_vector, "szabad_erdok", max_features=1000)
@@ -230,8 +283,8 @@ class NebihGeoServerClient:
         self,
         year: int,
         *,
-        bbox: tuple[float, float, float, float] | None = None,
-        srs: str = "EPSG:3857",
+        bbox: BBox | None = None,
+        srs: str = WEB_MERCATOR,
         max_features: int | None = 1000,
         cql_filter: str | None = None,
     ) -> dict[str, Any]:
@@ -245,12 +298,12 @@ class NebihGeoServerClient:
     def get_thematic_map(
         self,
         theme: str,
-        bbox: tuple[float, float, float, float],
+        bbox: BBox,
         *,
-        width: int = 1600,
-        height: int = 900,
-        srs: str = "EPSG:3857",
-        image_format: ImageFormat = "image/png8",
+        width: int = DEFAULT_WIDTH,
+        height: int = DEFAULT_HEIGHT,
+        srs: str = WEB_MERCATOR,
+        image_format: ImageFormat = DEFAULT_IMAGE_FORMAT,
         transparent: bool = True,
     ) -> bytes:
         """Download a themed WMS map, e.g. tulajdonforma, uzemmod, natura2000."""
@@ -273,18 +326,18 @@ class NebihGeoServerClient:
     def query(
         self,
         layer: str,
-        bbox: tuple[float, float, float, float],
+        bbox: BBox,
         *,
-        srs: str = "EPSG:3857",
+        srs: str = WEB_MERCATOR,
         raster_layer: str | None = None,
         vector: bool = True,
         raster: bool = True,
         max_features: int | None = 1000,
         cql_filter: str | None = None,
-        width: int = 1600,
-        height: int = 900,
+        width: int = DEFAULT_WIDTH,
+        height: int = DEFAULT_HEIGHT,
         style: str = "",
-        image_format: ImageFormat = "image/png8",
+        image_format: ImageFormat = DEFAULT_IMAGE_FORMAT,
         transparent: bool = True,
     ) -> ErdoterkepResult:
         """
@@ -326,18 +379,18 @@ class NebihGeoServerClient:
     def query_eov(
         self,
         layer: str,
-        upper_left: tuple[float, float],
-        lower_right: tuple[float, float],
+        upper_left: Point,
+        lower_right: Point,
         *,
         raster_layer: str | None = None,
         vector: bool = True,
         raster: bool = True,
         max_features: int | None = 1000,
         cql_filter: str | None = None,
-        width: int = 1600,
-        height: int = 900,
+        width: int = DEFAULT_WIDTH,
+        height: int = DEFAULT_HEIGHT,
         style: str = "",
-        image_format: ImageFormat = "image/png8",
+        image_format: ImageFormat = DEFAULT_IMAGE_FORMAT,
         transparent: bool = True,
         padding_ratio: float = 0.0,
     ) -> ErdoterkepResult:
@@ -346,7 +399,7 @@ class NebihGeoServerClient:
         return self.query(
             layer,
             bbox,
-            srs="EPSG:3857",
+            srs=WEB_MERCATOR,
             raster_layer=raster_layer,
             vector=vector,
             raster=raster,
@@ -366,8 +419,8 @@ class NebihGeoServerClient:
         layer: str,
         path: str | Path,
         *,
-        bbox: tuple[float, float, float, float] | None = None,
-        srs: str = "EPSG:3857",
+        bbox: BBox | None = None,
+        srs: str = WEB_MERCATOR,
         file_format: VectorFileFormat = "geojson",
         max_features: int | None = None,
         cql_filter: str | None = None,
@@ -381,51 +434,58 @@ class NebihGeoServerClient:
 
         Returns the feature count when it is known.
         """
-        normalized = file_format.lower()
-        output_path = Path(path)
+        data = self._download_vector(
+            layer, path, file_format, bbox=bbox, srs=srs, max_features=max_features, cql_filter=cql_filter
+        )
+        return len(data["features"]) if data is not None else None
 
-        if normalized == "geojson":
-            data = self.get_features(layer, bbox=bbox, srs=srs, output_format="application/json", max_features=max_features, cql_filter=cql_filter)
-            if not isinstance(data, dict):
-                raise ResponseFormatError("Expected GeoJSON response, got text response")
-            export.save_geojson(data, output_path)
-            return len(data.get("features", []))
-
-        if normalized in {"gml2", "gml3"}:
-            output_format: OutputFormat = "GML2" if normalized == "gml2" else "GML3"
-            data = self.get_features(layer, bbox=bbox, srs=srs, output_format=output_format, max_features=max_features, cql_filter=cql_filter)
-            if not isinstance(data, str):
-                raise ResponseFormatError("Expected GML text response, got JSON response")
-            export.save_text(data, output_path)
+    def _download_vector(
+        self,
+        layer: str,
+        path: str | Path,
+        file_format: VectorFileFormat,
+        *,
+        bbox: BBox | None,
+        srs: str,
+        max_features: int | None,
+        cql_filter: str | None,
+    ) -> dict[str, Any] | None:
+        """Keep the original features available for other outputs in the same CLI invocation."""
+        fmt = file_format.lower()
+        output_format = export.vector_output_format(fmt)
+        if output_format in {"GML2", "GML3"}:
+            text = self.get_features(
+                layer, bbox=bbox, srs=srs, output_format=output_format, max_features=max_features, cql_filter=cql_filter
+            )
+            if not isinstance(text, str):
+                raise ResponseFormatError("Expected GML text response")
+            export.save_text(text, path)
             return None
-
-        if normalized in {"gpkg", "shp"}:
-            # Check the optional dependency before spending a network round trip.
-            if normalized == "shp":
-                try:
-                    import shapefile  # noqa: F401
-                except ImportError as exc:
-                    raise RuntimeError(
-                        "Shapefile export requires pyshp: python -m pip install erdoterkep-client[shp]"
-                    ) from exc
-            else:
-                try:
-                    import geopandas  # noqa: F401
-                except ImportError as exc:
-                    raise RuntimeError(
-                        "GeoPackage export requires geopandas/pyogrio: python -m pip install erdoterkep-client[gpkg]"
-                    ) from exc
-
-            data = self.get_features(layer, bbox=bbox, srs=srs, output_format="application/json", max_features=max_features, cql_filter=cql_filter)
-            if not isinstance(data, dict):
-                raise ResponseFormatError("Expected GeoJSON response, got text response")
-            if normalized == "gpkg":
-                return export.save_geopackage(data, output_path, srs=srs)
-            return export.save_shapefile(data, output_path, layer=layer, srs=srs, bbox=bbox, cql_filter=cql_filter)
-
-        raise ValueError(f"Unsupported vector file format: {file_format}")
+        data = self.get_vector(layer, bbox=bbox, srs=srs, max_features=max_features, cql_filter=cql_filter)
+        if fmt == "gpkg":
+            export.save_geopackage(data, path, srs=srs)
+        elif fmt == "shp":
+            export.save_shapefile(data, path, layer=layer, srs=srs, bbox=bbox, cql_filter=cql_filter)
+        else:
+            export.save_geojson(data, path)
+        return data
 
     # -- WMS GetFeatureInfo / GetMap --
+
+    def _map_params(self, request: MapRequest, operation: str) -> dict[str, Any]:
+        catalog.require_capability(request.layer, "raster")
+        info = self.layer_info(request.layer)
+        return {
+            "SERVICE": "WMS",
+            "VERSION": "1.1.1",
+            "REQUEST": operation,
+            "LAYERS": self.resolve_layer(request.layer),
+            "STYLES": request.style or (info.style if info else ""),
+            "SRS": request.srs,
+            "BBOX": self.bbox_string(request.bbox),
+            "WIDTH": request.width,
+            "HEIGHT": request.height,
+        }
 
     def get_feature_info(
         self,
@@ -437,50 +497,38 @@ class NebihGeoServerClient:
         feature_count: int = 10,
     ) -> dict[str, Any] | str:
         """Query attributes under a pixel coordinate in a WMS map image."""
-        catalog.require_capability(map_request.layer, "raster")
-        params = {
-            "SERVICE": "WMS",
-            "VERSION": "1.1.1",
-            "REQUEST": "GetFeatureInfo",
-            "LAYERS": self.resolve_layer(map_request.layer),
-            "QUERY_LAYERS": self.resolve_layer(map_request.layer),
-            "STYLES": map_request.style,
-            "SRS": map_request.srs,
-            "BBOX": self.bbox_string(map_request.bbox),
-            "WIDTH": map_request.width,
-            "HEIGHT": map_request.height,
-            "X": int(x),
-            "Y": int(y),
-            "INFO_FORMAT": info_format,
-            "FEATURE_COUNT": int(feature_count),
-        }
+        params = self._map_params(map_request, "GetFeatureInfo")
+        if not (0 <= x < map_request.width and 0 <= y < map_request.height):
+            raise ValueError("Pixel outside the map")
+        params.update(
+            QUERY_LAYERS=params["LAYERS"], X=int(x), Y=int(y), INFO_FORMAT=info_format, FEATURE_COUNT=int(feature_count)
+        )
         response = self.request("wms", params)
-        if "json" in info_format.lower():
-            return response.json()
-        return response.text
+        return _json_object(response) if "json" in info_format.lower() else response.text
 
     def identify(
         self,
         layer: str,
-        point: tuple[float, float],
-        bbox: tuple[float, float, float, float],
+        point: Point,
+        bbox: BBox,
         *,
         width: int = 1200,
         height: int = 800,
-        srs: str = "EPSG:3857",
+        srs: str = WEB_MERCATOR,
         style: str = "",
         info_format: str = "application/json",
         feature_count: int = 10,
     ) -> dict[str, Any] | str:
         """Run WMS GetFeatureInfo at a map coordinate inside a known bbox."""
+        request = MapRequest(layer=layer, bbox=bbox, width=width, height=height, srs=srs, style=style)
         minx, miny, maxx, maxy = bbox
         x_coord, y_coord = point
-        if maxx == minx or maxy == miny:
-            raise ValueError("bbox width and height must be non-zero")
-        pixel_x = round((x_coord - minx) / (maxx - minx) * width)
-        pixel_y = round((maxy - y_coord) / (maxy - miny) * height)
+        if not (minx <= x_coord <= maxx and miny <= y_coord <= maxy):
+            raise ValueError("Point outside the map")
+        pixel_x = min(width - 1, int((x_coord - minx) / (maxx - minx) * width))
+        pixel_y = min(height - 1, int((maxy - y_coord) / (maxy - miny) * height))
         return self.get_feature_info(
-            MapRequest(layer=layer, bbox=bbox, width=width, height=height, srs=srs, style=style),
+            request,
             pixel_x,
             pixel_y,
             info_format=info_format,
@@ -492,8 +540,8 @@ class NebihGeoServerClient:
         layer: str,
         eov_y: float,
         eov_x: float,
-        upper_left: tuple[float, float],
-        lower_right: tuple[float, float],
+        upper_left: Point,
+        lower_right: Point,
         *,
         width: int = 1200,
         height: int = 800,
@@ -510,7 +558,7 @@ class NebihGeoServerClient:
             bbox,
             width=width,
             height=height,
-            srs="EPSG:3857",
+            srs=WEB_MERCATOR,
             style=style,
             info_format=info_format,
             feature_count=feature_count,
@@ -520,72 +568,54 @@ class NebihGeoServerClient:
         self,
         map_request: MapRequest,
         *,
-        image_format: ImageFormat = "image/png8",
+        image_format: ImageFormat = DEFAULT_IMAGE_FORMAT,
         transparent: bool = True,
         format_options: str | None = None,
     ) -> bytes:
         """Download a rendered WMS map image. SVG can also be requested."""
-        catalog.require_capability(map_request.layer, "raster")
-        params: dict[str, Any] = {
-            "LAYERS": self.resolve_layer(map_request.layer),
-            "STYLES": map_request.style,
-            "SRS": map_request.srs,
-            "FORMAT": image_format,
-            "TRANSPARENT": str(transparent).upper(),
-            "SERVICE": "WMS",
-            "VERSION": "1.1.1",
-            "REQUEST": "GetMap",
-            "BBOX": self.bbox_string(map_request.bbox),
-            "WIDTH": map_request.width,
-            "HEIGHT": map_request.height,
-        }
+        params = self._map_params(map_request, "GetMap")
+        params.update(FORMAT=image_format, TRANSPARENT=str(transparent).upper())
         if format_options:
             params["FORMAT_OPTIONS"] = format_options
-        return self.request("wms", params).content
+        response = self.request("wms", params)
+        _check_download(response)
+        return response.content
 
     # -- Plotting (fetches data, then hands off to erdoterkep_client.plotting) --
 
     def plot_on_osm_basemap(
         self,
-        layers: list[str],
+        layers: list[str] | dict[str, dict[str, Any]],
         *,
-        bbox: tuple[float, float, float, float] | None = None,
-        upper_left_eov: tuple[float, float] | None = None,
-        lower_right_eov: tuple[float, float] | None = None,
+        bbox: BBox | None = None,
+        upper_left_eov: Point | None = None,
+        lower_right_eov: Point | None = None,
         path: str | Path | None = None,
         zoom: int = 18,
         max_features: int | None = 1000,
         show: bool = False,
     ) -> Any:
-        """Plot WFS vector layers on OpenStreetMap tiles."""
-        from . import plotting
-
-        if bbox is None:
-            if upper_left_eov is None or lower_right_eov is None:
-                raise ValueError("Provide either bbox or upper_left_eov/lower_right_eov")
-            bbox = self.eov_bbox_to_web_mercator(upper_left_eov, lower_right_eov)
-
-        pad_x = (bbox[2] - bbox[0]) * 0.10
-        pad_y = (bbox[3] - bbox[1]) * 0.10
-        extent = (bbox[0] - pad_x, bbox[1] - pad_y, bbox[2] + pad_x, bbox[3] + pad_y)
-        basemap, basemap_extent = tiles.fetch_osm_mosaic(self.session, self.timeout, extent, zoom=zoom)
-
-        layer_data: list[tuple[str, dict[str, Any]]] = []
-        for layer in layers:
-            geojson = self.get_vector(layer, bbox=bbox, srs="EPSG:3857", max_features=max_features)
-            info = self.layer_info(layer)
-            layer_data.append((info.title if info else layer, geojson))
-
+        """Plot layer names or a mapping of names to downloaded EPSG:3857 GeoJSON."""
         eov_quad = None
         if upper_left_eov is not None and lower_right_eov is not None:
-            left, top = upper_left_eov
-            right, bottom = lower_right_eov
-            eov_quad = [
-                self.eov_to_web_mercator(left, top),
-                self.eov_to_web_mercator(right, top),
-                self.eov_to_web_mercator(right, bottom),
-                self.eov_to_web_mercator(left, bottom),
-            ]
+            eov_quad = projection.eov_corners(upper_left_eov, lower_right_eov)
+        if bbox is None:
+            if not eov_quad:
+                raise ValueError("Provide either bbox or upper_left_eov/lower_right_eov")
+            bbox = projection.point_bounds(eov_quad)
+
+        validate_bbox(bbox)
+        extent = projection.pad_bbox(bbox, 0.1)
+        basemap, basemap_extent = tiles.fetch_osm_mosaic(self.session, self.timeout, extent, zoom=zoom)
+        layer_data = []
+        for layer in layers:
+            geojson = (
+                layers[layer]
+                if isinstance(layers, dict)
+                else self.get_vector(layer, bbox=bbox, max_features=max_features)
+            )
+            info = self.layer_info(layer)
+            layer_data.append((info.title if info else layer, geojson))
 
         return plotting.render_osm_basemap(
             basemap, basemap_extent, extent, layer_data, eov_quad=eov_quad, path=path, show=show
@@ -607,17 +637,6 @@ class NebihGeoServerClient:
     save_excel = staticmethod(export.save_excel)
     save_table = staticmethod(export.save_table)
 
-    def plot_result(self, result: ErdoterkepResult, **kwargs: Any) -> Any:
-        from . import plotting
-
-        return plotting.plot_result(result, **kwargs)
-
-    def plot_geojson(self, geojson: dict[str, Any], **kwargs: Any) -> Any:
-        from . import plotting
-
-        return plotting.plot_geojson(geojson, **kwargs)
-
-    def plot_raster(self, raster: bytes, bbox: tuple[float, float, float, float], **kwargs: Any) -> Any:
-        from . import plotting
-
-        return plotting.plot_raster(raster, bbox, **kwargs)
+    plot_result = staticmethod(plotting.plot_result)
+    plot_geojson = staticmethod(plotting.plot_geojson)
+    plot_raster = staticmethod(plotting.plot_raster)

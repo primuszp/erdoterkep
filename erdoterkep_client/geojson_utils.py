@@ -5,10 +5,28 @@ from __future__ import annotations
 from collections.abc import Iterable
 from typing import Any
 
-from .exceptions import ErdoterkepError
+from .exceptions import ResponseFormatError
+from .models import BBox, Point
+from .projection import point_bounds
 
 
-def iter_geojson_rings(geojson: dict[str, Any]) -> Iterable[list[tuple[float, float]]]:
+def validate_features(geojson: dict[str, Any]) -> list[dict[str, Any]]:
+    features = geojson.get("features")
+    if (
+        geojson.get("type", "FeatureCollection") != "FeatureCollection"
+        or not isinstance(features, list)
+        or not all(isinstance(item, dict) for item in features)
+    ):
+        raise ResponseFormatError("Expected a GeoJSON FeatureCollection with a feature list")
+    return features
+
+
+def properties(feature: dict[str, Any]) -> dict[str, Any]:
+    value = feature.get("properties")
+    return value if isinstance(value, dict) else {}
+
+
+def iter_geojson_rings(geojson: dict[str, Any]) -> Iterable[list[Point]]:
     """Yield exterior rings from GeoJSON Polygon and MultiPolygon features."""
     for feature in geojson.get("features", []):
         geometry = feature.get("geometry") if isinstance(feature, dict) else None
@@ -16,29 +34,20 @@ def iter_geojson_rings(geojson: dict[str, Any]) -> Iterable[list[tuple[float, fl
             continue
         geom_type = geometry.get("type")
         coordinates = geometry.get("coordinates")
-        if geom_type == "Polygon" and coordinates:
-            yield [(float(x), float(y)) for x, y, *_ in coordinates[0]]
-        elif geom_type == "MultiPolygon" and coordinates:
-            for polygon in coordinates:
-                if polygon:
-                    yield [(float(x), float(y)) for x, y, *_ in polygon[0]]
+        if not coordinates or geom_type not in {"Polygon", "MultiPolygon"}:
+            continue
+        polygons = [coordinates] if geom_type == "Polygon" else coordinates
+        for polygon in polygons:
+            if polygon:
+                yield [(float(x), float(y)) for x, y, *_ in polygon[0]]
 
 
 def iter_properties(geojson: dict[str, Any]) -> Iterable[dict[str, Any]]:
     """Iterate only attribute dictionaries from a GeoJSON FeatureCollection."""
     for feature in geojson.get("features", []):
-        props = feature.get("properties")
-        if isinstance(props, dict):
-            yield props
+        if isinstance(feature, dict) and isinstance(feature.get("properties"), dict):
+            yield feature["properties"]
 
 
-def geojson_bbox(geojson: dict[str, Any]) -> tuple[float, float, float, float]:
-    xs: list[float] = []
-    ys: list[float] = []
-    for ring in iter_geojson_rings(geojson):
-        for x, y in ring:
-            xs.append(x)
-            ys.append(y)
-    if not xs or not ys:
-        raise ErdoterkepError("Cannot determine bbox from an empty GeoJSON geometry set")
-    return min(xs), min(ys), max(xs), max(ys)
+def geojson_bbox(geojson: dict[str, Any]) -> BBox:
+    return point_bounds(point for ring in iter_geojson_rings(geojson) for point in ring)
