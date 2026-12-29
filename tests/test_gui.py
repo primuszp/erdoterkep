@@ -129,33 +129,75 @@ def test_retry_restart_and_acknowledge(tmp_path, monkeypatch):
 
 
 def test_live_map_progress_for_mosaic(monkeypatch, browser):
-    active = Event()
-    release = Event()
-    calls = []
+    from threading import Barrier
+
+    both = Barrier(3)
+    release = [Event(), Event()]
+    calls = {}
 
     def raster(self, key, bbox, *, width, height, srs, image_format):
-        calls.append(bbox)
-        if len(calls) == 2:
-            active.set()
-            release.wait(5)
+        index = int(bbox[0] > MOSAIC["bbox"][0])
+        calls[index] = (bbox, self.session)
+        both.wait(2)
+        assert release[index].wait(5)
         return png(width, height)
 
     monkeypatch.setattr(gui.NebihGeoServerClient, "get_raster", raster)
     path = "/api/jobs/" + browser.post("/api/jobs", json=MOSAIC).get_json()["id"]
     cursor = path + "?source=1&after=1"
     try:
-        assert active.wait(3)
-        state = browser.get(path).get_json()
-        assert state["state"] == "running"
-        snapshot = state["progress"]
-        assert snapshot["completed"] == [list(calls[0])]
-        assert snapshot["active"] == list(calls[1])
+        both.wait(2)
+        assert calls[0][1] is not calls[1][1]
+        snapshot = browser.get(path).get_json()["progress"]
+        assert sorted(snapshot["active_tiles"]) == [list(calls[i][0]) for i in range(2)]
+        release[1].set()
+        for _ in range(150):
+            snapshot = browser.get(path).get_json()["progress"]
+            if snapshot["completed"]:
+                break
+            time.sleep(0.01)
+        assert snapshot["completed"] == [list(calls[1][0])]
+        assert snapshot["active_tiles"] == [list(calls[0][0])]
         assert snapshot["percent"] == 50
         assert snapshot["eta_seconds"] >= 1
         assert browser.get(cursor).get_json()["progress"]["completed"] == []
     finally:
-        release.set()
+        for event in release:
+            event.set()
     state = wait_for_result(browser, cursor)
     assert state["state"] == "ready"
     assert state["progress"]["percent"] == 100
-    assert state["progress"]["completed"] == [list(calls[1])]
+    assert state["progress"]["completed"] == [list(calls[0][0])]
+
+
+def test_cancel_stops_dispatch_and_resume_reuses_in_flight_tiles(monkeypatch, browser):
+    from threading import Barrier
+
+    from erdoterkep_client import area
+
+    monkeypatch.setattr(area, "MAP_TILE", 10)
+    payload = {**MOSAIC, "bbox": [749000, 318000, 749030, 318030]}
+    first_wave = Barrier(5)
+    release = Event()
+    calls = []
+
+    def raster(self, key, bbox, *, width, height, srs, image_format):
+        calls.append(bbox)
+        if not release.is_set():
+            first_wave.wait(3)
+            assert release.wait(5)
+        return png(width, height)
+
+    monkeypatch.setattr(gui.NebihGeoServerClient, "get_raster", raster)
+    path = "/api/jobs/" + browser.post("/api/jobs", json=payload).get_json()["id"]
+    try:
+        first_wave.wait(3)
+        assert len(browser.get(path).get_json()["progress"]["active_tiles"]) == 4
+        assert browser.delete(path).status_code == 204
+    finally:
+        release.set()
+    again = "/api/jobs/" + browser.post("/api/jobs", json=payload).get_json()["id"]
+    state = wait_for_result(browser, again)
+    assert state["state"] == "ready"
+    assert state["report"]["images"][0]["reused_tiles"] == 4
+    assert len(set(calls)) == len(calls) == 9

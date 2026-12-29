@@ -62,7 +62,8 @@ class _Jobs:
     def __init__(self, cache_dir: Path) -> None:
         self.cache_dir = cache_dir
         self.worker = ThreadPoolExecutor(max_workers=1)
-        self.client = NebihGeoServerClient(timeout=25)
+        self.clients = tuple(NebihGeoServerClient(timeout=25) for _ in range(4))
+        self.client = self.clients[0]
         self.current: _Job | None = None
         self.area: AreaDownload | None = None
         self.lock = Lock()
@@ -81,7 +82,9 @@ class _Jobs:
         try:
             job.progress("Kijelölés ellenőrzése")
             if self.area is None or self.area.bbox != plan.bbox:
-                self.area = AreaDownload(self.client, plan.bbox, cache_dir=self.cache_dir)
+                self.area = AreaDownload(
+                    self.client, plan.bbox, cache_dir=self.cache_dir, extra_clients=self.clients[1:]
+                )
             if refresh:
                 self.area.clear()
             for attempt in range(len(RETRY_DELAYS) + 1):
@@ -111,7 +114,8 @@ class _Jobs:
         if self.current:
             self.current.cancelled.set()
         self.worker.shutdown(cancel_futures=True)
-        self.client.close()
+        for client in self.clients:
+            client.close()
 
 
 def create_app(token: str, *, cache_dir: Path | None = None) -> Any:

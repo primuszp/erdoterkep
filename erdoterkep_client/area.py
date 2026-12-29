@@ -7,7 +7,7 @@ import io
 import json
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator
-from concurrent.futures import CancelledError
+from concurrent.futures import FIRST_COMPLETED, CancelledError, Future, ThreadPoolExecutor, wait
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -15,7 +15,8 @@ from hashlib import sha256
 from math import ceil
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Any
+from threading import Event
+from typing import Any, TypeVar
 from zipfile import ZIP_DEFLATED, ZipFile
 
 from . import export, projection, spatial
@@ -36,6 +37,8 @@ MAP_TILE = 1600
 MAX_FEATURES = 15  # The public WFS caps resultType=hits and features, but reports full JSON totals.
 MAX_TILE_SPAN = 10000  # metres, EOV
 Progress = Callable[[str], None]
+Clients = tuple[NebihGeoServerClient, ...]
+TileResult = TypeVar("TileResult")
 
 
 @contextmanager
@@ -229,8 +232,66 @@ def _index_tile(rows: list[dict]) -> dict[tuple[bytes, int], dict]:
     return indexed
 
 
+def _run_tiles(
+    clients: Clients,
+    pending: list[BBox],
+    parts: Parts,
+    tracking: DownloadProgress | None,
+    notify: Callable[[], None],
+    fetch: Callable[[NebihGeoServerClient, BBox, bytes | None], TileResult],
+    accept: Callable[[BBox, TileResult], None],
+) -> None:
+    """Only the coordinator schedules children, reads checkpoints and assembles results."""
+    failed = Event()
+
+    def request(client: NebihGeoServerClient, bounds: BBox, saved: bytes | None) -> TileResult:
+        if tracking and saved is None:
+            tracking.start(bounds)
+        try:
+            return fetch(client, bounds, saved)
+        except Exception:
+            failed.set()
+            if tracking:
+                tracking.fail(bounds)
+            raise
+
+    if len(clients) == 1:
+        while pending:
+            bounds = pending.pop()
+            saved = parts.read(bounds)
+            notify()
+            accept(bounds, request(clients[0], bounds, saved))
+        return
+
+    available = list(reversed(clients))
+    # No queued backlog. On error, already running workers finish their atomic saves before retry.
+    with ThreadPoolExecutor(max_workers=len(clients)) as pool:
+        running: dict[Future[TileResult], tuple[NebihGeoServerClient, BBox]] = {}
+        while pending or running:
+            while pending and available:
+                bounds = pending.pop()
+                saved = parts.read(bounds)
+                notify()
+                if failed.is_set():
+                    break
+                client = available.pop()
+                future = pool.submit(request, client, bounds, saved)
+                running[future] = client, bounds
+            done, _ = wait(running, return_when=FIRST_COMPLETED)
+            for future in done:
+                client, bounds = running.pop(future)
+                available.append(client)
+                accept(bounds, future.result())
+            if running and not pending:
+                notify()
+
+
+class _MergeError(ResponseFormatError):
+    """The source changed across tiles. Invalidate parts only after the workers stop."""
+
+
 def _download_candidates(
-    client: NebihGeoServerClient,
+    clients: Clients,
     name: str,
     bbox: BBox,
     count: int,
@@ -238,59 +299,78 @@ def _download_candidates(
     parts: Parts,
     tracking: DownloadProgress | None,
 ) -> tuple[list[dict], dict[str, int]]:
-    """Bisect the original WFS query, checking each union against its parent's hit count."""
+    """Schedule independent WFS requests, then verify every union in spatial order."""
     tiles = received = reused = 0
+    pending: list[BBox] = []
+    ancestry = {bbox: (bbox, 0, 0, 0)}
+    results: dict[BBox, dict[tuple[bytes, int], dict]] = {}
 
-    def visit(
-        bounds: BBox, expected: int | None, depth: int, stalled: int, parent: int = 0
-    ) -> dict[tuple[bytes, int], dict]:
-        nonlocal tiles, received, reused
-        if expected == 0:
-            if tracking:
-                tracking.complete(bounds, cached=True)
-            return {}
-        if expected is None or not _needs_tiles(bounds, expected):
-            saved = parts.read(bounds)
-            if saved is None:
-                progress(f"{tiles + 1}. rész lekérése · {reused} mentett rész felhasználva")
-                if tracking:
-                    tracking.start(bounds)
-                hits, rows = _read_tile(client, name, bounds, expected)
-                # Record split decisions too, so no capped parent has to be requested again.
-                parts.save(bounds, json.dumps([hits, rows], allow_nan=False).encode())
-            else:
-                hits, rows = json.loads(saved)
-                if rows is not None:
-                    reused += 1
-                    progress(f"Folytatás · {reused} mentett rész betöltve")
-            if tracking:
-                tracking.complete(bounds, cached=saved is not None, split=rows is None)
-            if rows is not None:
-                tiles += 1
-                received += len(rows)
-                return _index_tile(rows)
+    def fetch(client: NebihGeoServerClient, bounds: BBox, saved: bytes | None) -> tuple[int, list[dict] | None, bool]:
+        if saved is None:
+            hits, rows = _read_tile(client, name, bounds, count if bounds == bbox else None)
+            # Save split decisions as well as complete leaves, including out-of-order replies.
+            parts.save(bounds, json.dumps([hits, rows], allow_nan=False).encode())
         else:
-            hits = expected
-        stalled = stalled + 1 if hits == parent else 0
+            hits, rows = json.loads(saved)
+        if tracking:
+            tracking.complete(bounds, cached=saved is not None, split=rows is None)
+        return hits, rows, saved is not None
+
+    def split(bounds: BBox, hits: int) -> None:
+        _, depth, stalled, parent_hits = ancestry[bounds]
+        stalled = stalled + 1 if hits == parent_hits else 0
         # A dense cluster may occupy just one corner of a wide rectangle.
         span = max(bounds[2] - bounds[0], bounds[3] - bounds[1])
         if depth >= 24 or (stalled >= 6 and span <= 100):
             raise ResponseFormatError("A felosztás nem csökkenti eléggé a találatszámot. Jelölj ki kisebb területet.")
-        progress(f"Terület felosztása · {tiles} rész elkészült")
-        first, second = _split(bounds)
-        merged = visit(first, None, depth + 1, stalled, hits)
-        other = visit(second, None, depth + 1, stalled, hits)
-        progress(f"Részek egyesítése · {tiles} rész letöltve")
-        for key, row in other.items():
-            merged.setdefault(key, row)
-        if len(merged) != hits:
-            parts.clear()
-            raise ResponseFormatError(
-                f"Az egyesítés után {hits} helyett {len(merged)} jelölt maradt. Frissítsd az előnézetet."
-            )
-        return merged
+        for child in reversed(_split(bounds)):
+            ancestry[child] = (bounds, depth + 1, stalled, hits)
+            pending.append(child)
 
-    candidates = list(visit(bbox, count, 0, 0).values())
+    def accept(bounds: BBox, result: tuple[int, list[dict] | None, bool]) -> None:
+        nonlocal tiles, received, reused
+        hits, rows, cached = result
+        if rows is None:
+            split(bounds, hits)
+            return
+        tiles += 1
+        received += len(rows)
+        reused += int(cached)
+        results[bounds] = _index_tile(rows)
+        # Fold complete sibling pairs immediately, always keeping the first half's records.
+        while bounds != bbox:
+            parent, _, _, expected = ancestry.pop(bounds)
+            first, second = _split(parent)
+            if first not in results or second not in results:
+                return
+            progress(f"Részek egyesítése · {tiles} rész letöltve")
+            merged = results.pop(first)
+            for key, row in results.pop(second).items():
+                merged.setdefault(key, row)
+            if len(merged) != expected:
+                raise _MergeError(
+                    f"Az egyesítés után {expected} helyett {len(merged)} jelölt maradt. Frissítsd az előnézetet."
+                )
+            results[parent] = merged
+            bounds = parent
+
+    def notify() -> None:
+        progress(f"Részek lekérése · {tiles} kész · {reused} mentett rész felhasználva")
+
+    if count == 0:
+        results[bbox] = {}
+        if tracking:
+            tracking.complete(bbox, cached=True)
+    elif _needs_tiles(bbox, count):
+        split(bbox, count)
+    else:
+        pending.append(bbox)
+    try:
+        _run_tiles(clients, pending, parts, tracking, notify, fetch, accept)
+    except _MergeError:
+        parts.clear()
+        raise
+    candidates = list(results[bbox].values())
     return candidates, {"tiles": tiles, "duplicates_removed": received - count, "reused_tiles": reused}
 
 
@@ -303,7 +383,7 @@ def _image_size(bbox: BBox) -> tuple[int, int]:
 
 
 def _write_map(
-    client: NebihGeoServerClient,
+    clients: Clients,
     item: LayerInfo,
     plan: Selection,
     folder: Path,
@@ -321,32 +401,47 @@ def _write_map(
     tiles = cols * rows
     pil = require("PIL.Image", "gui")
     mosaic = pil.new("RGBA", (width, height)) if tiles > 1 else None
+    positions = {}
     for row in range(rows):
         y0, y1 = row * height // rows, (row + 1) * height // rows
         for col in range(cols):
             x0, x1 = col * width // cols, (col + 1) * width // cols
             bounds = (left + x0 * dx, top + y1 * dy, left + x1 * dx, top + y0 * dy)
-            pixels = parts.read(bounds)
-            cached = pixels is not None
-            progress(f"{item.title} · Térképkép {row * cols + col + 1}/{tiles} · {parts.reused} mentett rész")
-            if pixels is None:
-                if tracking:
-                    tracking.start(bounds)
-                pixels = client.get_raster(
-                    key, bounds, width=x1 - x0, height=y1 - y0, srs=EOV, image_format="image/png"
-                )
-            with pil.open(io.BytesIO(pixels)) as image:
-                if image.format != "PNG" or image.size != (x1 - x0, y1 - y0):
-                    raise ValueError("A kapott térkép formátuma vagy mérete eltér a kérttől.")
-                if mosaic is None:
-                    image.verify()
-                    path.write_bytes(pixels)
-                else:
-                    mosaic.paste(image.convert("RGBA"), (x0, y0))
-            if not cached:
-                parts.save(bounds, pixels)
-            if tracking:
-                tracking.complete(bounds, cached=cached)
+            positions[bounds] = (x0, y0, x1 - x0, y1 - y0)
+
+    def fetch(client: NebihGeoServerClient, bounds: BBox, saved: bytes | None) -> Any:
+        _, _, w, h = positions[bounds]
+        pixels = saved
+        if pixels is None:
+            pixels = client.get_raster(key, bounds, width=w, height=h, srs=EOV, image_format="image/png")
+        with pil.open(io.BytesIO(pixels)) as image:
+            if image.format != "PNG" or image.size != (w, h):
+                raise ValueError("A kapott térkép formátuma vagy mérete eltér a kérttől.")
+            if mosaic is None:
+                image.verify()
+                result = pixels
+            else:
+                result = image.convert("RGBA")
+        if saved is None:
+            parts.save(bounds, pixels)
+        if tracking:
+            tracking.complete(bounds, cached=saved is not None)
+        return result
+
+    completed = 0
+
+    def accept(bounds: BBox, result: Any) -> None:
+        nonlocal completed
+        if mosaic is None:
+            path.write_bytes(result)
+        else:
+            mosaic.paste(result, positions[bounds][:2])
+        completed += 1
+
+    def notify() -> None:
+        progress(f"{item.title} · Térképkép · {completed}/{tiles} kész · {parts.reused} mentett rész")
+
+    _run_tiles(clients, list(reversed(positions)), parts, tracking, notify, fetch, accept)
     if mosaic is not None:
         progress(f"{item.title} · {tiles} képrész egyesítése")
         mosaic.save(path)
@@ -369,7 +464,14 @@ def _write_map(
 class AreaDownload:
     """Reuse successful WFS requests for one rectangle. Only one caller runs at a time."""
 
-    def __init__(self, client: NebihGeoServerClient, bbox: BBox, *, cache_dir: Path | None = None):
+    def __init__(
+        self, client: NebihGeoServerClient, bbox: BBox, *, cache_dir: Path | None = None, extra_clients: Clients = ()
+    ):
+        self.clients = (client, *extra_clients)
+        if len({id(c) for c in self.clients}) != len(self.clients) or any(
+            c.base_url != client.base_url for c in extra_clients
+        ):
+            raise ValueError("A párhuzamos lekérésekhez külön kliensek és azonos adatforrás szükséges.")
         self._temp = None
         if cache_dir is None:
             self._temp = TemporaryDirectory(prefix="erdoterkep-parts-")
@@ -413,7 +515,9 @@ class AreaDownload:
             count = self._count(name, progress)
             parts = self.checkpoint.layer("wfs", name, count, MAX_FEATURES)
             try:
-                candidates, stats = _download_candidates(self.client, name, self.bbox, count, progress, parts, tracking)
+                candidates, stats = _download_candidates(
+                    self.clients, name, self.bbox, count, progress, parts, tracking
+                )
             except ResponseFormatError:
                 del self._counts[name]
                 raise
@@ -548,7 +652,7 @@ class AreaDownload:
                 layer = tracking.begin(index, item.title + " · PNG") if tracking else None
                 with _layer_errors(item):
                     report["images"].append(
-                        _write_map(self.client, item, plan, folder, progress, self.checkpoint, layer)
+                        _write_map(self.clients, item, plan, folder, progress, self.checkpoint, layer)
                     )
             progress("ZIP-csomag összeállítása")
             if plan.enrich and plan.vectors:

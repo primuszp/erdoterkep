@@ -554,3 +554,121 @@ def test_progress_tracks_only_complete_leaf_tiles_across_resume(tmp_path):
     assert tracker.snapshot()["completed"] == c.vectors[1:]
     assert tracker.snapshot()["percent"] == 99
     assert tracker.snapshot()["active"] is None
+
+
+def test_parallel_wfs_reversed_completion_preserves_export_order(monkeypatch, tmp_path):
+    from threading import Event
+
+    from erdoterkep_client.progress import DownloadProgress
+
+    server = Tiles()
+    server.capped = True
+    second = Tiles()
+    upper_done = Event()
+    plan = selection(enrich=False)
+    tracker = DownloadProgress(plan.bbox, 1)
+    fetch = server.get_vector
+
+    def request(layer, **kwargs):
+        bounds = kwargs["bbox"]
+        if bounds[3] == server.mid:
+            assert upper_done.wait(2), "lower half blocked the upper half"
+        return fetch(layer, **kwargs)
+
+    complete = tracker.complete
+
+    def done(bounds, **kwargs):
+        complete(bounds, **kwargs)
+        if bounds[1] == server.mid:
+            upper_done.set()
+
+    monkeypatch.setattr(tracker, "complete", done)
+    for client in (server, second):
+        monkeypatch.setattr(client, "get_vector", request)
+    job = AreaDownload(server, plan.bbox, cache_dir=tmp_path, extra_clients=(second,))
+    report = job.run(plan, prepare=True, tracking=tracker)
+    assert report["layers"][0]["count"] == 4
+    assert tracker.snapshot()["completed"][0][1] == server.mid
+    assert len(server.vectors) == 3
+    with ZipFile(io.BytesIO(job.archive)) as z:
+        features = json.loads(z.read("erdoreszletek.geojson"))["features"]
+        latitudes = [feature["geometry"]["coordinates"][1] for feature in features]
+        assert latitudes == sorted(latitudes)
+    again = AreaDownload(server, plan.bbox, cache_dir=tmp_path, extra_clients=(second,))
+    assert again.run(plan, prepare=True)["layers"][0]["reused_tiles"] == 2
+    assert len(server.vectors) == 3
+
+
+def test_invalid_subtree_stops_before_requesting_rest(monkeypatch, tmp_path):
+    from erdoterkep_client import area
+
+    c = Tiles()
+    monkeypatch.setattr(area, "MAX_FEATURES", 3)
+    lower, upper = area._split(c.bounds)
+
+    def inconsistent(layer, *, bbox, **kwargs):
+        c.vectors.append(bbox)
+        if bbox == lower:
+            return {"features": [{}], "numberMatched": 3}
+        return {"features": [], "numberMatched": 0}
+
+    monkeypatch.setattr(c, "get_vector", inconsistent)
+    job = AreaDownload(c, c.bounds, cache_dir=tmp_path)
+    with pytest.raises(ValueError, match="egyesítés"):
+        job.run(selection(), prepare=True)
+    assert upper not in c.vectors
+    assert not list(tmp_path.rglob("*.part"))
+
+
+def test_cancel_during_checkpoint_read_does_not_dispatch(monkeypatch):
+    from concurrent.futures import CancelledError
+
+    from erdoterkep_client import area
+
+    cancelled = False
+    c = Tiles()
+    c.capped = True
+
+    def read(self, bounds):
+        nonlocal cancelled
+        cancelled = True
+
+    def notify(message):
+        if cancelled:
+            raise CancelledError
+
+    monkeypatch.setattr(area.Parts, "read", read)
+    job = AreaDownload(c, c.bounds, extra_clients=(Tiles(),))
+    with pytest.raises(CancelledError):
+        job.run(selection(), prepare=True, progress=notify)
+    assert not c.vectors
+
+
+def test_worker_failure_stops_dispatch_during_checkpoint_read(monkeypatch):
+    from threading import Event
+
+    from erdoterkep_client import area
+    from erdoterkep_client.progress import DownloadProgress
+
+    failed = Event()
+    c = Tiles()
+    other = Tiles()
+    plan = selection()
+    tracker = DownloadProgress(plan.bbox, 1)
+    _, second = area._split(plan.bbox)
+    monkeypatch.setattr(area, "MAX_FEATURES", 3)
+
+    def offline(*args, **kwargs):
+        raise TimeoutError("offline")
+
+    def read(self, bounds):
+        if bounds == second:
+            assert failed.wait(2)
+
+    monkeypatch.setattr(c, "get_vector", offline)
+    monkeypatch.setattr(area.Parts, "read", read)
+    monkeypatch.setattr(tracker, "fail", lambda bounds: failed.set())
+    job = AreaDownload(c, c.bounds, extra_clients=(other,))
+    with pytest.raises(ValueError, match="offline"):
+        job.run(plan, prepare=True, tracking=tracker)
+    assert not other.vectors

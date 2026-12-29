@@ -2,6 +2,8 @@
 
 ## Kiadás előtt
 
+- A térképes letöltő rétegenként egyszerre legfeljebb négy vektoros vagy képi részt kér le. A térképen minden folyamatban lévő rész látható, az időbecslés figyelembe veszi a párhuzamos letöltést.
+
 - Letöltés közben a térkép zölddel jelzi az aktuális réteg kész részeit, kék szaggatott kerettel a folyamatban lévő lekérést. Az oldalsávban a teljes csomag készültsége és a becsült hátralévő idő látható.
 
 - A térképes letöltő a megszakadt lekéréseket automatikusan újrapróbálja. A mentett vektoros és képi részek az alkalmazás újraindítása után is felhasználhatók. A Frissítés törli az adott terület mentett részeit.

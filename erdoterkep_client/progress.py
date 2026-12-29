@@ -22,7 +22,7 @@ class DownloadProgress:
         self._total = total
         self._source = 0
         self._title = ""
-        self._active: BBox | None = None
+        self._active: dict[BBox, None] = {}
         self._tiles: list[BBox] = []
         self._seen: set[BBox] = set()
         self._coverage = 0.0
@@ -41,23 +41,31 @@ class DownloadProgress:
                 self._tiles.clear()
                 self._seen.clear()
                 self._coverage = 0.0
-            self._active = None
+            self._active.clear()
         return self
 
     def start(self, bounds: BBox) -> None:
         with self._lock:
-            self._active = bounds
-            self._started = monotonic()
+            if not self._active:
+                self._started = monotonic()
+            self._active[bounds] = None
+
+    def fail(self, bounds: BBox) -> None:
+        with self._lock:
+            self._active.pop(bounds, None)
 
     def pause(self) -> None:
         with self._lock:
-            self._active = None
+            self._active.clear()
 
     def complete(self, bounds: BBox, *, cached: bool = False, split: bool = False) -> None:
         with self._lock:
-            if self._active is not None and not cached:
-                self._seconds += monotonic() - self._started
-            self._active = None
+            if bounds in self._active:
+                # A shared clock counts overlapping transfers only once.
+                now = monotonic()
+                self._seconds += now - self._started
+                self._started = now
+                del self._active[bounds]
             if split or bounds in self._seen:
                 return
             self._seen.add(bounds)
@@ -83,7 +91,8 @@ class DownloadProgress:
                 "title": self._title,
                 "after": after,
                 "completed": self._tiles[after:],
-                "active": self._active,
+                "active": next(iter(self._active), None),
+                "active_tiles": list(self._active),
                 "percent": 100 if ready else min(99, int(100 * covered / self._total)),
                 "eta_seconds": 0 if ready else eta,
             }

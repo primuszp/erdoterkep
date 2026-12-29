@@ -54,20 +54,22 @@ function downloadView(map) {
     return source;
   }
   const completed = overlay("#00a66a66", "#006744", 1.5);
-  const active = new ol.Feature();
-  overlay("#2685ff55", "#064bb5", 3, [8, 4]).addFeature(active);
+  const active = overlay("#2685ff55", "#064bb5", 3, [8, 4]);
   let source = 0,
     drawn = 0;
-  function highlight(bounds) {
-    const geometry = active.getGeometry();
-    $("working").hidden = !bounds;
-    if (bounds && geometry && ol.extent.equals(bounds, geometry.getExtent())) return;
-    if (bounds || geometry) active.setGeometry(bounds ? ol.geom.Polygon.fromExtent(bounds) : undefined);
+  function rectangle(bounds) {
+    return new ol.Feature(ol.geom.Polygon.fromExtent(bounds));
+  }
+  function highlight(tiles) {
+    $("working").hidden = !tiles.length;
+    $("working").textContent = tiles.length + " rész letöltés alatt";
+    active.clear(true);
+    if (tiles.length) active.addFeatures(tiles.map(rectangle));
   }
   function reset() {
     source = drawn = 0;
     completed.clear(true);
-    highlight(null);
+    highlight([]);
     $("transfer").hidden = $("tileLegend").hidden = true;
     $("guide").hidden = false;
   }
@@ -75,9 +77,8 @@ function downloadView(map) {
     if (p.source !== source || p.after !== drawn) completed.clear(true);
     source = p.source;
     drawn = p.after + p.completed.length;
-    if (p.completed.length)
-      completed.addFeatures(p.completed.map((b) => new ol.Feature(ol.geom.Polygon.fromExtent(b))));
-    highlight(p.active);
+    if (p.completed.length) completed.addFeatures(p.completed.map(rectangle));
+    highlight(p.active_tiles ?? (p.active ? [p.active] : []));
     $("guide").hidden = !!source;
     $("tileLegend").hidden = !source;
     $("tileLayer").textContent = source + "/" + p.total + " · " + p.title;
@@ -91,7 +92,7 @@ function downloadView(map) {
         : remainingTime(p.eta_seconds);
   }
   function pause() {
-    highlight(null);
+    highlight([]);
     $("eta").textContent = "Szünetel";
   }
   return { reset, update, pause, cursor: () => "?source=" + source + "&after=" + drawn };
